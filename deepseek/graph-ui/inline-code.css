@@ -1,0 +1,447 @@
+/* Native pan and zoom move the root. Counter-scale text to keep both ends
+   readable and leave the rest of the plane available for navigation. */
+.graph-inline-branch {
+  --site-ink: var(--graph-diff-modified);
+  --site-bg: var(--graph-diff-modified-bg);
+  --site-edge: var(--graph-diff-modified-border);
+  position: absolute;
+  z-index: 8;
+  display: grid;
+  gap: 5px;
+  pointer-events: none;
+  transform-origin: 0 0;
+  transform: scale(calc(1 / var(--graph-scale)));
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 16px;
+}
+.graph-inline-branch > svg { pointer-events: none; z-index: -1; fill: none; stroke: var(--purple); stroke-width: 1.6; }
+.graph-inline-bar, .graph-inline-method, .graph-inline-wire span {
+  pointer-events: auto;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  box-shadow: 0 2px 6px var(--shadow-md);
+  border-radius: 7px;
+}
+.graph-inline-bar {
+  display: flex;
+  justify-self: center;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  height: 27px;
+  gap: 3px;
+  padding: 1px 3px 1px 10px;
+  cursor: default;
+  font-variant-numeric: tabular-nums;
+}
+.graph-inline-label, .graph-inline-status, .graph-inline-title > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.graph-inline-label { font-weight: 600; margin-right: 5px; }
+.graph-inline-status, .graph-inline-position { color: var(--ink-2); white-space: nowrap; }
+.graph-inline-control {
+  flex: none;
+  font: 18px/21px system-ui, sans-serif;
+  color: var(--ink);
+  background: transparent;
+  cursor: pointer;
+  border: none;
+  border-radius: 4px;
+  width: 23px;
+  padding: 0;
+}
+.graph-inline-control:hover:enabled { color: var(--purple); background: var(--soft); }
+.graph-inline-control:disabled { opacity: .35; cursor: default; }
+.graph-inline-row {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(74px, 10vw, 110px) minmax(0, 1fr);
+  cursor: pointer;
+  pointer-events: auto;
+  align-items: stretch;
+}
+.graph-inline-row[data-change="added"] {
+  --site-ink: var(--graph-diff-added);
+  --site-bg: var(--graph-diff-added-bg);
+  --site-edge: var(--graph-diff-added-border);
+}
+.graph-inline-method { min-width: 0; overflow: hidden; }
+.graph-inline-title { display: grid; padding: 3px 10px; }
+.graph-inline-title strong { font: 600 13px/18px ui-monospace, monospace; }
+.graph-inline-title span { font-size: 11px; line-height: 15px; color: var(--ink-2); direction: rtl; text-align: left; }
+.graph-inline-row:is(:hover, :focus-visible, [aria-pressed="true"], [data-selected="true"]) .graph-inline-method {
+  border-color: var(--site-edge);
+  box-shadow: 0 0 0 1px var(--site-edge), 0 3px 8px var(--shadow-md);
+}
+.graph-inline-row:is([aria-pressed="true"], [data-selected="true"]) strong { color: var(--site-ink); }
+.graph-inline-wire {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  position: relative;
+  color: var(--ink-2);
+  background: linear-gradient(currentColor, currentColor) center / 100% 1.5px no-repeat;
+}
+.graph-inline-wire::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  border: 5px solid transparent;
+  border-left: 7px solid currentColor;
+  border-right: 0;
+}
+.graph-inline-wire span { font-size: 11px; line-height: 17px; padding: 0 5px; }
+.graph-inline-row:is([aria-pressed="true"], [data-selected="true"]) .graph-inline-wire { color: var(--site-ink); }
+.graph-inline-row[aria-pressed="true"] .graph-inline-wire span { border-color: var(--site-edge); background: var(--site-bg); }
+.graph-inline-missing { display: block; padding: 5px 10px; color: var(--ink-2); }
+.graph-inline-snippet {
+  display: block;
+  background: var(--soft);
+  border-top: 1px solid var(--line);
+  padding: 3px 0;
+  font: 12px/17px ui-monospace, monospace;
+  white-space: pre;
+  tab-size: 2;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+.graph-inline-line { display: flex; width: max-content; min-width: 100%; }
+.graph-inline-line[data-active] { background: var(--site-bg); }
+.graph-inline-number {
+  position: sticky;
+  left: 0;
+  background: inherit;
+  min-width: 37px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--ink-2);
+  padding: 0 5px;
+  user-select: none;
+}
+.graph-inline-line:not([data-active]) .graph-inline-number { background: var(--soft); }
+.graph-inline-line[data-active] .graph-inline-number { color: var(--site-ink); box-shadow: inset 3px 0 var(--site-edge); }
+.graph-inline-line .graph-code-text { padding: 0 8px 0 3px; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-row { grid-template-columns: minmax(0, 1fr); gap: 5px; position: relative; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-wire { position: absolute; right: 8px; top: 8px; background: none; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-wire::after { top: 100%; right: 10px; transform: rotate(90deg); }
+.graph-inline-branch[data-narrow="true"] [data-side="source"] .graph-inline-title { padding-right: 80px; }
+
+.graph-inline-range {
+  display: block;
+  padding: 0 10px 3px;
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.graph-inline-body-scroll {
+  padding: 0;
+  box-sizing: border-box;
+  overflow: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+.graph-inline-body-scroll:focus-visible { outline: 2px solid var(--site-edge); outline-offset: -2px; }
+.graph-inline-body-lines .graph-inline-line { height: 17px; }
+.graph-inline-body-lines .graph-inline-number { font-variant-numeric: tabular-nums; }
+
+/* The code columns stay in their ordinary grid. Draw the curve over the gap
+   using the actual vertical positions of the two highlighted lines. */
+.graph-inline-line-linked { position: relative; }
+.graph-inline-line-linked .graph-inline-wire { position: static; background: none; }
+.graph-inline-line-linked .graph-inline-wire::after { display: none; }
+.graph-inline-line-linked .graph-inline-line-label {
+  position: absolute;
+  left: var(--line-link-x, 50%);
+  top: var(--line-link-y, 50%);
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  max-width: var(--line-link-width, 100px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.graph-inline-line-linked > .graph-inline-line-wire {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  z-index: 1;
+  pointer-events: none;
+  color: var(--site-ink);
+}
+.graph-inline-line-path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.graph-inline-line-origin, .graph-inline-line-arrow { fill: currentColor; }
+.graph-inline-line-linked:is([data-source-line-state="above"], [data-source-line-state="below"],
+  [data-target-line-state="above"], [data-target-line-state="below"]) .graph-inline-line-path {
+  stroke-dasharray: 4 3;
+}
+.graph-inline-line-indicator {
+  fill: currentColor;
+  stroke: var(--paper);
+  stroke-width: 3px;
+  paint-order: stroke;
+  text-anchor: middle;
+  dominant-baseline: central;
+  font: 700 13px/1 system-ui, sans-serif;
+}
+.graph-inline-line-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; cursor: pointer; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-line-linked { padding-right: 28px; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-line-linked .graph-inline-wire { position: absolute; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-line-linked .graph-inline-line-label {
+  position: static;
+  transform: none;
+  max-width: 85px;
+}
+
+/* Each lane contains all methods, with only the cards near its scroll
+   viewport mounted. Connections are drawn in the shared graph coordinates. */
+.graph-inline-network { display: grid; gap: 4px; min-width: 0; pointer-events: auto; }
+.graph-inline-network-board {
+  display: grid;
+  position: relative;
+  grid-template-columns: minmax(0, 1fr) clamp(90px, 12vw, 150px) minmax(0, 1fr);
+  min-height: 0;
+  pointer-events: none;
+}
+.graph-inline-network-lane {
+  position: relative;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  min-height: 0;
+  min-width: 0;
+  pointer-events: auto;
+  padding: 2px 2px 2px 2px;
+}
+.graph-inline-network-lane[data-side="source"] { grid-column: 1; }
+.graph-inline-network-lane[data-side="target"] { grid-column: 3; }
+.graph-inline-network-lane-content { position: relative; min-width: 0; }
+.graph-inline-network-card {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-color: var(--site-edge);
+}
+.graph-inline-network-card .graph-inline-title { flex: 0 0 auto; padding: 2px 8px; }
+.graph-inline-network-card .graph-inline-range { flex: 0 0 auto; line-height: 12px; padding: 0 8px 2px; }
+.graph-inline-network-card .graph-inline-range:empty { display: none; }
+.graph-inline-network-code { flex: 1 1 0; min-height: 0; overscroll-behavior-y: auto; }
+.graph-inline-network-code .graph-inline-body-lines { width: max-content; min-width: 100%; }
+.graph-inline-network-code .graph-inline-number { cursor: default; }
+.graph-inline-network-code [data-line-linked] .graph-inline-number { cursor: pointer; }
+.graph-inline-network-code [data-line-linked] .graph-inline-number:focus-visible { outline: 1px solid var(--site-edge); outline-offset: -1px; }
+.graph-inline-network-gap { color: var(--ink-2); padding-left: 3px; }
+.graph-inline-network-pending {
+  background: var(--paper);
+  color: var(--ink-2);
+  padding: 5px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.graph-inline-network-status {
+  justify-self: center;
+  font-size: 11px;
+  padding: 2px 8px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.graph-inline-network-board > .graph-inline-network-wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 1;
+  color: var(--site-ink);
+}
+.graph-inline-network-edge { color: var(--site-ink); opacity: .73; }
+.graph-inline-network-edge[data-change="added"] { color: var(--graph-diff-added); }
+.graph-inline-network-edge[data-change="moved"] { color: var(--graph-diff-modified); }
+.graph-inline-network-edge:is([data-selected="true"], [data-hover="true"]) { opacity: 1; }
+.graph-inline-network-edge:is([data-selected="true"], [data-hover="true"]) .graph-inline-line-path { stroke-width: 2.8; }
+.graph-inline-network-edge:is([data-source-line-state="above"], [data-source-line-state="below"],
+ [data-source-line-state="unavailable"], [data-target-line-state="above"], [data-target-line-state="below"],
+ [data-target-line-state="unavailable"]) .graph-inline-line-path { stroke-dasharray: 4 3; }
+.graph-inline-network-edge .graph-inline-line-hit { stroke-width: 10px; }
+.graph-inline-network[data-narrow="true"] .graph-inline-network-board {
+  grid-template-columns: minmax(0, 1fr) 32px;
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  row-gap: 7px;
+}
+.graph-inline-network[data-narrow="true"] .graph-inline-network-lane[data-side="source"] { grid-column: 1; grid-row: 1; }
+.graph-inline-network[data-narrow="true"] .graph-inline-network-lane[data-side="target"] { grid-column: 1; grid-row: 2; }
+.graph-inline-branch[data-narrow="true"] .graph-inline-network-card[data-side="source"] .graph-inline-title { padding-right: 8px; }
+
+.graph-inline-network { pointer-events: none; }
+.graph-inline-network-status { pointer-events: auto; }
+.graph-inline-network[data-full="false"] .graph-inline-network-card .graph-inline-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 17px;
+  padding: 0 6px;
+}
+.graph-inline-network[data-full="false"] .graph-inline-title strong { flex: 0 1 auto; line-height: 17px; }
+.graph-inline-network[data-full="false"] .graph-inline-title span { flex: 1 1 0; min-width: 0; }
+.graph-inline-network[data-full="false"] .graph-inline-network-card .graph-inline-range { display: none; }
+.graph-inline-network-relation {
+  fill: currentColor;
+  stroke: var(--paper);
+  stroke-width: 4px;
+  paint-order: stroke;
+  text-anchor: middle;
+  dominant-baseline: central;
+  font: 600 11px/1 system-ui, sans-serif;
+  pointer-events: none;
+}
+.graph-inline-network-edge:not([data-selected="true"]):not([data-hover="true"]) :is(.graph-inline-network-relation, .graph-inline-line-indicator) { display: none; }
+.graph-inline-network[data-narrow="true"] .graph-inline-network-relation { display: none; }
+
+/* Both hover and a pinned selection highlight direct references of a
+   physical code line, including rows mounted later during scrolling. */
+.graph-inline-network[data-line-focused="true"] .graph-inline-network-edge:not([data-line-related="true"]) {
+  opacity: .13;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-network-edge:not([data-line-related="true"]) .graph-inline-line-path {
+  stroke-width: 1.6;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-network-edge:not([data-line-related="true"]) :is(.graph-inline-network-relation, .graph-inline-line-indicator) {
+  display: none;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-network-edge[data-line-related="true"] {
+  opacity: 1;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-network-edge[data-line-related="true"] .graph-inline-line-path {
+  stroke-width: 2.8;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-network-edge[data-line-related="true"] .graph-inline-line-indicator {
+  display: inline;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-line[data-active]:not([data-line-focus]) {
+  background: color-mix(in srgb, var(--site-bg) 30%, var(--soft));
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-line[data-active]:not([data-line-focus]) .graph-inline-number {
+  color: var(--ink-2);
+  box-shadow: none;
+}
+.graph-inline-network[data-line-focused="true"] .graph-inline-line[data-active]:not([data-line-focus]) mark {
+  opacity: .62;
+}
+.graph-inline-network .graph-inline-line[data-line-focus] {
+  background: color-mix(in srgb, var(--site-edge) 23%, var(--paper));
+  box-shadow: inset 0 1px color-mix(in srgb, var(--site-edge) 45%, transparent),
+    inset 0 -1px color-mix(in srgb, var(--site-edge) 45%, transparent);
+}
+.graph-inline-network .graph-inline-line[data-line-focus="origin"] {
+  background: color-mix(in srgb, var(--site-edge) 37%, var(--paper));
+  outline: 1px solid var(--site-edge);
+  outline-offset: -1px;
+}
+.graph-inline-network .graph-inline-line[data-line-focus] .graph-inline-number {
+  background: inherit;
+  color: var(--site-ink);
+  box-shadow: inset 4px 0 var(--site-edge);
+}
+
+/* The native file-level map provides spatial context behind the expanded
+   code network. Keep its wires visually subordinate to the method links. */
+.graph-map-plane:has(> .graph-inline-branch .graph-inline-network) > :is(svg, canvas, .graph-map-node, .graph-map-spread, .graph-live-overlay) { opacity: .20; }
+.graph-inline-branch:has(> .graph-inline-network) > svg { opacity: .25; stroke-dasharray: 4 4; }
+
+.graph-inline-network-status { display: flex; align-items: center; gap: 7px; }
+.graph-inline-network-status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.graph-inline-network[data-line-pinned="true"] .graph-inline-network-status {
+  border-color: var(--site-edge);
+  color: var(--site-ink);
+}
+.graph-inline-pin-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: min(68vw, 780px);
+  overflow-x: auto;
+  overflow-anchor: none;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.graph-inline-pin-list[hidden] { display: none; }
+.graph-inline-network[data-line-pinned="true"] .graph-inline-network-status-text { max-width: 48%; flex: 0 1 auto; }
+.graph-inline-pin-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  color: var(--pin-color);
+  background: color-mix(in srgb, var(--pin-color) 10%, var(--paper));
+  border: 1px solid var(--pin-color);
+  border-radius: 4px;
+  font: inherit;
+  cursor: pointer;
+}
+.graph-inline-pin-chip::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--pin-color); }
+.graph-inline-pin-chip:hover, .graph-inline-pin-chip:focus-visible { outline: 1px solid var(--pin-color); outline-offset: -1px; }
+.graph-inline-network .graph-inline-line[data-line-pinned="true"] {
+  outline: 2px solid var(--site-edge);
+  outline-offset: -2px;
+}
+.graph-inline-network .graph-inline-line[data-line-pinned="true"] .graph-inline-number {
+  font-weight: 700;
+  box-shadow: inset 5px 0 var(--site-ink);
+}
+
+
+/* Two pinned endpoints can share a row or a link. Use colored bands in the
+   line gutter and parallel strokes for edges shared by both pins. */
+.graph-inline-network .graph-inline-line[data-pin-slots] {
+  background: var(--pin-background);
+  box-shadow: inset 0 1px color-mix(in srgb, var(--pin-color) 45%, transparent),
+    inset 0 -1px color-mix(in srgb, var(--pin-color) 45%, transparent);
+}
+.graph-inline-network .graph-inline-line[data-pin-slots][data-line-pinned="true"] { outline-color: var(--pin-color); }
+.graph-inline-network .graph-inline-line[data-pin-slots] .graph-inline-number {
+  color: var(--pin-color);
+  box-shadow: none;
+}
+.graph-inline-network .graph-inline-line[data-pin-slots] .graph-inline-number::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 5px;
+  background: var(--pin-gutter);
+  pointer-events: none;
+}
+.graph-inline-network .graph-inline-line[data-pin-slots] mark[data-pin-slots] {
+  color: var(--pin-color);
+  background: var(--pin-background);
+  box-shadow: inset 0 -2px var(--pin-color);
+}
+.graph-inline-network .graph-inline-line[data-pin-slots] mark:not([data-pin-slots]) { opacity: .63; }

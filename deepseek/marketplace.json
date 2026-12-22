@@ -1,0 +1,13 @@
+{
+  "name": "ai-infra-deepseek",
+  "default": "ai-infra-mod",
+  "plugins": {
+    "ai-infra-mod":          { "binary": "ai-infra-mod",         "tools": 80, "skills": 19, "hooks": true  },
+    "graph-map":             { "binary": "graph-map",            "tools": 16, "skills": 7,  "hooks": false },
+    "system-orchestration":  { "binary": "orch-engine",          "tools": 25, "skills": 12, "hooks": true  },
+    "context-graph":         { "binary": "context-graph-engine", "tools": 17, "skills": 14, "hooks": true  },
+    "skill-foundry":         { "binary": "skill-foundry",        "tools": 8,  "skills": 8,  "hooks": false },
+    "agent-guardrails":      { "binary": "guardrails",           "tools": 4,  "skills": 4,  "hooks": true  },
+    "skillcache":            { "binary": "skillcache-engine",    "tools": 9,  "skills": 7,  "hooks": false }
+  }
+}

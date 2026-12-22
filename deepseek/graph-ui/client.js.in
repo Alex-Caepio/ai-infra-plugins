@@ -1,0 +1,450 @@
+// DSH's published client-module factory format. React is supplied by Harness.
+window.__ModuleLoader__.load({
+  id: PACKAGE_NAME,
+  factory: require => {
+    const { createElement: h, useEffect, useRef, useState } = require('react')
+    const inject = ['slots', 'uiConversation', 'uiSession', 'uiWorkspace']
+    let pendingJump, pendingReplay, nextReplayRequest = Date.now()
+    const jumpListeners = new Set()
+    const splitListeners = new Map()
+    const validSession = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)
+    const validCall = id => typeof id === 'string' && id.length > 0 && id.length <= 512
+
+    function addGraphDraft(context, sessionId, event) {
+      const message = event.data
+      if (message.kind !== 'ai-infra-graph-ask' ||
+          typeof message.prompt !== 'string' || !message.prompt.trim() || message.prompt.length > 20000) return
+      let applied = false
+      try {
+        const binding = context.get('sessions')?.binding(sessionId)
+        const conversation = context.get('conversation')
+        applied = !!binding && conversation?.input?.requestDraftInitialization(binding, {
+          prompt: message.prompt, whenDraftExists: 'append',
+        }) === 'applied'
+      } catch { applied = false }
+      event.source.postMessage({ kind: 'ai-infra-graph-ask-result', sessionId, ok: applied }, event.origin)
+      if (applied) {
+        // Harness fixes Chat as the first tab in the current conversation.
+        document.querySelector('[data-conversation-tabs] [role="tab"]')?.click()
+      }
+      return applied
+    }
+
+    // Harness 0.3 exposes a stable, encoded record identity on each native
+    // Trajectory ledger row. Decode only tool identities, never visible text
+    // or the row number (which changes as older history loads).
+    function trajectoryCall(row) {
+      if (!row || row.hasAttribute('data-collapsed-summary') || row.hasAttribute('data-request-only')) return null
+      try {
+        const parts = decodeURIComponent(row.getAttribute('data-trajectory-row-key') ?? '').split('\u0000')
+        if (parts.length === 3 && ['tool', 'subtool'].includes(parts[0]) && row.getAttribute('data-kind') === parts[0] && parts[1] === 'call' && validCall(parts[2])) return parts[2]
+      } catch { /* An unknown ledger key is not a tool identity. */ }
+      return null
+    }
+
+    function nativeTrajectoryHost(sessionId) {
+      for (const content of document.querySelectorAll('[data-conversation-session][data-conversation-variant="main"]')) {
+        if (content.getAttribute('data-conversation-session') !== sessionId) continue
+        const view = content.querySelector('[data-slot="conversation.view"]')
+        const trajectory = view?.querySelector('[data-conversation-composer-overlay]')
+        if (trajectory?.querySelector('[data-trajectory-scroll]')) return { area: view.parentElement, trajectory, scroll: content.querySelector('[data-conversation-scroll]') }
+      }
+      return null
+    }
+
+    // Keep the shipped Trajectory view mounted. Its session-scoped store
+    // remains the owner of the actual tool focus; the extra iframe is just
+    // a sibling layout pane, with its own lightweight Replay document.
+    function mountSplitPane({ sessionId, area, trajectory, scroll, actions, context, onClose }) {
+      const pane = document.createElement('section'), divider = document.createElement('div'), iframe = document.createElement('iframe')
+      const css = document.createElement('style')
+      css.textContent = `
+        [data-graph-split-host] { display:grid !important; grid-template-columns:minmax(0,var(--graph-split-ratio,46%)) 6px minmax(0,1fr); grid-template-rows:minmax(0,1fr); overflow:hidden; min-height:0; min-width:0; }
+        [data-graph-split-trajectory] { grid-column:1; grid-row:1; min-width:0; min-height:0; overflow:hidden; }
+        [data-graph-split-divider] { grid-column:2; grid-row:1; cursor:col-resize; touch-action:none; background:var(--dsw-alias-border-default,#c8c8ce); outline-offset:-2px; user-select:none; }
+        [data-graph-split-divider]:hover,[data-graph-split-divider]:focus-visible { background:#8b6fe0; }
+        [data-graph-split-pane] { grid-column:3; grid-row:1; min-width:0; min-height:0; overflow:hidden; display:flex; background:var(--dsw-alias-bg-layer-1,#fff); }
+        [data-graph-split-pane] iframe { display:block; flex:1; min-width:0; min-height:0; width:100%; height:100%; border:0; }
+        [data-graph-split-scroll] > [data-composer-seat] { right:calc(100% - var(--graph-split-ratio,46%)) !important; }
+        [data-graph-split-host][data-graph-split-stacked] { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,var(--graph-split-ratio,46%)) 6px minmax(0,1fr); }
+        [data-graph-split-host][data-graph-split-stacked] > [data-graph-split-divider] { grid-column:1; grid-row:2; cursor:row-resize; }
+        [data-graph-split-host][data-graph-split-stacked] > [data-graph-split-pane] { grid-column:1; grid-row:3; }
+        [data-graph-split-scroll][data-graph-split-stacked] > [data-composer-seat] { right:0 !important; bottom:calc(100% - var(--graph-split-ratio,46%)) !important; }
+        [data-graph-split-trajectory] tr[data-graph-split-match] > td { background:color-mix(in srgb,#8b6fe0 18%,transparent) !important; }
+        [data-graph-split-trajectory] tr[data-graph-split-match] > td:first-child { box-shadow:inset 4px 0 #8b6fe0; }
+        [data-graph-split-trajectory] tr[data-graph-split-match="timing-only"] > td:first-child { box-shadow:inset 4px 0 #b98512; }
+        [data-graph-split-trajectory] tr[data-graph-split-live] > td { outline:1px solid #15965d; outline-offset:-1px; }
+        [data-graph-split-trajectory] tr[data-graph-split-live="running"] > td:first-child { box-shadow:inset 4px 0 #15965d; }
+        [data-graph-split-trajectory] tr[data-graph-split-live="failed"] > td { outline-color:#d34b52; }
+      `
+      document.head.append(css)
+      area.setAttribute('data-graph-split-host', '')
+      trajectory.setAttribute('data-graph-split-trajectory', '')
+      scroll?.setAttribute('data-graph-split-scroll', '')
+      pane.setAttribute('data-graph-split-pane', ''); pane.setAttribute('aria-label', 'Graph Map Replay pane')
+      divider.setAttribute('data-graph-split-divider', ''); divider.setAttribute('role', 'separator'); divider.setAttribute('aria-label', 'Resize Trajectory and Replay'); divider.tabIndex = 0
+      iframe.title = 'Graph Map Replay'; iframe.src = new URL('ai-infra/graph-map/sessions/' + encodeURIComponent(sessionId) + '/replay', document.baseURI).href
+      pane.append(iframe); area.append(divider, pane)
+      let ratio = 46, stacked = false, pointer, ready = false, pendingCall, disposed = false, highlightFrame = 0, lastFocus, focusTicket = 0, selectionId = 0, liveEnabled = false, liveAction
+      const marks = new Map()
+      function resize(value = ratio) {
+        ratio = Math.max(25, Math.min(75, value)); stacked = area.clientWidth < 760
+        for (const node of [area, scroll].filter(Boolean)) {
+          node.toggleAttribute('data-graph-split-stacked', stacked); node.style.setProperty('--graph-split-ratio', `${ratio}%`)
+        }
+        divider.setAttribute('aria-orientation', stacked ? 'horizontal' : 'vertical')
+        divider.setAttribute('aria-valuemin', '25'); divider.setAttribute('aria-valuemax', '75'); divider.setAttribute('aria-valuenow', String(Math.round(ratio)))
+      }
+      resize(); const observer = new ResizeObserver(() => resize()); observer.observe(area)
+      divider.addEventListener('pointerdown', event => { if (event.button !== 0) return; pointer = event.pointerId; divider.setPointerCapture(pointer); event.preventDefault() })
+      divider.addEventListener('pointermove', event => {
+        if (pointer !== event.pointerId) return
+        const bounds = area.getBoundingClientRect()
+        const value = stacked ? (event.clientY - bounds.top) / bounds.height : (event.clientX - bounds.left) / bounds.width
+        if (Number.isFinite(value)) resize(100 * value)
+      })
+      const endDrag = event => { if (pointer === event.pointerId) pointer = undefined }
+      divider.addEventListener('pointerup', endDrag); divider.addEventListener('pointercancel', endDrag); divider.addEventListener('lostpointercapture', endDrag)
+      divider.addEventListener('keydown', event => {
+        const movement = stacked ? { ArrowUp: -5, ArrowDown: 5 } : { ArrowLeft: -5, ArrowRight: 5 }
+        if (event.key in movement) { event.preventDefault(); resize(ratio + movement[event.key]) }
+      })
+      function paint() {
+        highlightFrame = 0
+        for (const row of trajectory.querySelectorAll('tr[data-trajectory-row-key]')) {
+          const callId = trajectoryCall(row), evidence = marks.get(callId)
+          if (evidence) { if (row.getAttribute('data-graph-split-match') !== evidence) row.setAttribute('data-graph-split-match', evidence) }
+          else if (row.hasAttribute('data-graph-split-match')) row.removeAttribute('data-graph-split-match')
+          if (liveEnabled && liveAction?.callId === callId) {
+            if (row.getAttribute('data-graph-split-live') !== liveAction.status) row.setAttribute('data-graph-split-live', liveAction.status)
+          } else if (row.hasAttribute('data-graph-split-live')) row.removeAttribute('data-graph-split-live')
+        }
+      }
+      const schedulePaint = () => { if (!highlightFrame) highlightFrame = requestAnimationFrame(paint) }
+      const mutation = new MutationObserver(schedulePaint)
+      mutation.observe(trajectory, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-trajectory-row-key'] })
+      function nativeFocus(callId, loadOlder = true) {
+        if (!validCall(callId) || disposed || callId === lastFocus) return
+        lastFocus = callId; const ticket = ++focusTicket
+        actions?.openView?.('trajectory', { kind: 'tool-call', callId })
+        if (!loadOlder) return
+        // Native focus expands and scrolls the actual record. If the record
+        // is in older unloaded session history, page it in using the session
+        // controller, stopping when another Replay step supersedes the focus.
+        void (async () => {
+          const session = context?.get('sessions')?.binding(sessionId)?.session
+          const target = context?.get('uiConversation')?.binding(sessionId)?.target('trajectory')
+          if (!session || !target) return
+          const hasCall = snapshot => {
+            function contains(node) { return !!node && (node.callId === callId || (node.subCalls ?? []).some(contains) || (node.blocks ?? []).some(contains)) }
+            return (snapshot?.eventNodes ?? []).some(contains) || (snapshot?.runningCalls ?? []).some(contains)
+          }
+          let loaded = false
+          while (!disposed && ticket === focusTicket && session.getSnapshot().hasMore && !hasCall(target.getSnapshot())) {
+            loaded = true
+            const before = target.getSnapshot(); await session.loadOlder()
+            if (target.getSnapshot() === before) break
+          }
+          if (loaded && !disposed && ticket === focusTicket && hasCall(target.getSnapshot())) {
+            actions?.openView?.('trajectory', { kind: 'tool-call', callId })
+          }
+        })().catch(() => {})
+      }
+      function setFrame(frame) {
+        marks.clear()
+        const rows = Array.isArray(frame?.actions) ? frame.actions.filter(action => action.sessionId === sessionId && validCall(action.callId)) : []
+        for (const row of rows) {
+          const evidence = ['observed-mutation', 'recorded-diff', 'declared-file', 'timing-only'].includes(row.evidence) ? row.evidence : 'timing-only'
+          marks.set(row.callId, evidence)
+          if (validCall(row.focusCallId)) marks.set(row.focusCallId, evidence)
+        }
+        const preferred = frame?.selectedCallId && marks.has(frame.selectedCallId) ? frame.selectedCallId : (rows[0]?.callId ?? null)
+        if (liveEnabled && liveAction) nativeFocus(liveAction.callId, false)
+        else if (preferred) nativeFocus(preferred)
+        else { lastFocus = undefined; focusTicket++; actions?.completeViewRequest?.() }
+        schedulePaint()
+      }
+      const post = (kind, fields = {}) => iframe.contentWindow?.postMessage({ kind, sessionId, ...fields }, window.location.origin)
+      function setLive(enabled, activity) {
+        liveEnabled = enabled === true
+        liveAction = liveEnabled && validCall(activity?.callId) ? { callId: activity.callId, status: ['running', 'completed', 'failed'].includes(activity.status) ? activity.status : 'running' } : undefined
+        if (liveAction) nativeFocus(liveAction.callId, false)
+        schedulePaint()
+      }
+      function selectCall(callId) {
+        // Native selection is already visible; stop automatic playback focus
+        // while the matching historical batch is resolved in the other pane.
+        focusTicket++; lastFocus = callId; liveEnabled = false; liveAction = undefined; marks.clear(); schedulePaint(); pendingCall = { callId, selectionId: ++selectionId }
+        if (ready) { post('ai-infra-graph-split-select', pendingCall); pendingCall = undefined }
+      }
+      function transmitTheme() {
+        const color = getComputedStyle(document.documentElement).colorScheme
+        post('ai-infra-graph-split-theme', { theme: color.split(' ')[0] === 'dark' ? 'dark' : color.split(' ')[0] === 'light' ? 'light' : undefined })
+      }
+      const themeWatcher = new MutationObserver(transmitTheme)
+      themeWatcher.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] })
+      function receive(event) {
+        const message = event.data
+        if (event.origin !== window.location.origin || event.source !== iframe.contentWindow || message?.sessionId !== sessionId) return
+        if (message.kind === 'ai-infra-graph-ask') {
+          if (addGraphDraft(context, sessionId, event)) onClose()
+          return
+        }
+        if (message.kind === 'ai-infra-graph-split-ready') {
+          ready = true; transmitTheme()
+          if (pendingCall) { post('ai-infra-graph-split-select', pendingCall); pendingCall = undefined }
+        } else if (message.kind === 'ai-infra-graph-split-live') {
+          setLive(message.enabled, message.activity)
+        } else if (message.kind === 'ai-infra-graph-split-frame') {
+          // Ignore initialization frames while waiting for an explicit user selection.
+          if (!pendingCall && message.selectionId === selectionId) setFrame(message.frame)
+        } else if (message.kind === 'ai-infra-graph-trajectory' && validSession(message.actionSessionId) && validCall(message.callId)) {
+          if (message.actionSessionId === sessionId) { lastFocus = undefined; nativeFocus(message.callId) }
+          else {
+            const workspace = context?.get('uiWorkspace')
+            if (workspace?.openSession) { pendingJump = { sessionId: message.actionSessionId, callId: message.callId, expires: Date.now() + 15000 }; workspace.openSession(message.actionSessionId); for (const listener of jumpListeners) listener(); onClose() }
+          }
+        }
+      }
+      window.addEventListener('message', receive)
+      return { selectCall, dispose() {
+        disposed = true; focusTicket++; actions?.completeViewRequest?.(); window.removeEventListener('message', receive); observer.disconnect(); mutation.disconnect(); themeWatcher.disconnect()
+        if (highlightFrame) cancelAnimationFrame(highlightFrame)
+        for (const row of trajectory.querySelectorAll('[data-graph-split-match], [data-graph-split-live]')) { row.removeAttribute('data-graph-split-match'); row.removeAttribute('data-graph-split-live') }
+        for (const node of [area, scroll].filter(Boolean)) { node.removeAttribute('data-graph-split-host'); node.removeAttribute('data-graph-split-scroll'); node.removeAttribute('data-graph-split-stacked'); node.style.removeProperty('--graph-split-ratio') }
+        trajectory.removeAttribute('data-graph-split-trajectory'); pane.remove(); divider.remove(); css.remove()
+      } }
+    }
+
+    // The header utility belongs to this conversation even when its native
+    // Trajectory view is mounted and Graph Map is not. Watch explicit user
+    // selection gestures only; native openView focus must not bounce back.
+    function TrajectoryRelay({ sessionId, context, actions, useStore, useProjection }) {
+      const marker = useRef(null), splitPane = useRef(null)
+      const [status, setStatus] = useState('')
+      const [split, setSplit] = useState(false)
+      const view = useStore?.(state => state.view)
+      const directory = useProjection?.('workingDirectory')
+      const remote = useProjection?.('workingDirectoryHost')
+      function openSplit() {
+        if (!actions?.setView || remote) return
+        try {
+          const binding = context.get('uiConversation')?.binding(sessionId)
+          if (!binding) { setStatus('Trajectory is unavailable'); return }
+          binding.activate('trajectory'); actions.setView('trajectory'); setSplit(true); setStatus('')
+        } catch { setStatus('Trajectory is unavailable') }
+      }
+      useEffect(() => {
+        splitListeners.set(sessionId, openSplit)
+        return () => splitListeners.delete(sessionId)
+      }, [sessionId, actions, context, remote])
+      useEffect(() => {
+        if (!split) return
+        if (view !== 'trajectory' || remote) { setSplit(false); return }
+        let seek, stopped = false
+        const deadline = Date.now() + 10000
+        function attach() {
+          if (stopped) return
+          const host = nativeTrajectoryHost(sessionId)
+          if (host) {
+            try { splitPane.current = mountSplitPane({ sessionId, ...host, actions, context, onClose: () => setSplit(false) }) }
+            catch { setStatus('Split Replay could not be opened'); setSplit(false) }
+          } else if (Date.now() < deadline) seek = setTimeout(attach, 50)
+          else { setStatus('Trajectory is unavailable'); setSplit(false) }
+        }
+        attach()
+        return () => { stopped = true; clearTimeout(seek); splitPane.current?.dispose(); splitPane.current = null }
+      }, [split, view, sessionId, directory, remote, actions, context])
+      useEffect(() => {
+        let requestedMore = false, timer, lookup, attempted, timelinePress, timelineTimer
+        const relevant = () => {
+          const request = pendingReplay?.sessionId === sessionId ? pendingReplay : pendingJump?.sessionId === sessionId ? pendingJump : null
+          return request && Date.now() < request.expires ? request : null
+        }
+        function relay() {
+          const request = relevant()
+          if (!request || attempted === request) return
+          let header = marker.current
+          while (header && !header.querySelector('[data-conversation-tabs]')) header = header.parentElement
+          const tabs = header?.querySelector('[data-conversation-tabs]')
+          const graph = [...(tabs?.querySelectorAll('[role=tab]') ?? [])].find(tab => tab.textContent.trim() === 'Graph Map')
+          if (graph) {
+            attempted = request
+            if (graph.getAttribute('aria-selected') !== 'true') graph.click()
+            return
+          }
+          if (tabs) {
+            const more = tabs.parentElement.querySelector('button[aria-haspopup=menu]')
+            if (more && more.getAttribute('aria-expanded') !== 'true' && !requestedMore) { more.click(); requestedMore = true }
+            if (more?.getAttribute('aria-expanded') === 'true') {
+              const entry = [...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === 'Graph Map')
+              if (entry) { attempted = request; entry.click(); return }
+            }
+          }
+          timer = setTimeout(relay, 100)
+        }
+        const start = () => { clearTimeout(timer); requestedMore = false; relay() }
+        jumpListeners.add(start); start()
+
+        function select(event) {
+          if (event.isTrusted === false) return
+          if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return
+          if (event.type === 'click' && event.button !== 0) return
+          const row = event.target?.closest?.('tr[data-trajectory-row-key]')
+          if (!row || row.closest('[data-conversation-session]')?.getAttribute('data-conversation-session') !== sessionId || !row.closest('[data-trajectory-scroll]')) return
+          if (event.target.closest('button,a,input,select,textarea,[role=button]')) return
+          clearTimeout(timelineTimer); return selectRow(row)
+        }
+        async function selectRow(row) {
+          lookup?.abort(); setStatus('')
+          const callId = trajectoryCall(row)
+          if (!callId) return
+          if (splitPane.current) { splitPane.current.selectCall(callId); return }
+          lookup = new AbortController(); const { signal } = lookup
+          setStatus('Finding Replay update…')
+          try {
+            const url = new URL('ai-infra/graph-map/sessions/' + encodeURIComponent(sessionId) + '/replay-focus', document.baseURI)
+            url.searchParams.set('call_id', callId)
+            const response = await fetch(url, { signal, cache: 'no-store' })
+            if (!response.ok) throw new Error('Replay lookup unavailable')
+            const focus = await response.json()
+            if (signal.aborted || !row.isConnected) return
+            if (!focus.matched) { setStatus('No graph update for this action'); return }
+            if (focus.sessionId !== sessionId || focus.callId !== callId || !/^[a-f0-9]{16}$/.test(focus.projectId)) throw new Error('Unexpected Replay focus')
+            pendingReplay = { ...focus, requestId: ++nextReplayRequest, expires: Date.now() + 30000 }
+            setStatus('')
+            for (const listener of jumpListeners) listener()
+          } catch { if (!signal.aborted) setStatus('Replay lookup unavailable') }
+        }
+        // A click on a native timeline span also selects a ledger record.
+        // Wait for that specific selected row to render, then decode its
+        // stable call identity. Dragging a time range merely pans/filters.
+        function timelineDown(event) {
+          if (event.isTrusted === false || event.button !== 0) return
+          timelinePress = undefined; clearTimeout(timelineTimer)
+          const span = event.target?.closest?.('[data-timeline-record-index]')
+          const owner = span?.closest('[data-conversation-session]')
+          if (owner?.getAttribute('data-conversation-session') !== sessionId || !['tool', 'subtool'].includes(span.getAttribute('data-timeline-span'))) return
+          const index = Number(span.getAttribute('data-timeline-record-index'))
+          if (!Number.isSafeInteger(index) || index < 0) return
+          lookup?.abort(); clearTimeout(timelineTimer); setStatus('')
+          timelinePress = { index, owner, x: event.clientX, pointerId: event.pointerId }
+        }
+        function timelineUp(event) {
+          const press = timelinePress
+          timelinePress = undefined
+          if (!press || event.pointerId !== press.pointerId || Math.abs(event.clientX - press.x) >= 3) return
+          const deadline = Date.now() + 1500
+          function waitForRow() {
+            if (!press.owner.isConnected) return
+            const row = press.owner.querySelector(`[data-trajectory-scroll] tr[data-record-index="${press.index}"][aria-selected="true"]`)
+            if (row && trajectoryCall(row)) { void selectRow(row); return }
+            if (Date.now() < deadline) timelineTimer = setTimeout(waitForRow, 50)
+          }
+          timelineTimer = setTimeout(waitForRow, 0)
+        }
+        document.addEventListener('click', select)
+        document.addEventListener('keydown', select)
+        document.addEventListener('pointerdown', timelineDown)
+        const timelineCancel = () => { timelinePress = undefined; clearTimeout(timelineTimer) }
+        document.addEventListener('pointerup', timelineUp)
+        document.addEventListener('pointercancel', timelineCancel)
+        return () => {
+          lookup?.abort(); jumpListeners.delete(start); clearTimeout(timer); clearTimeout(timelineTimer)
+          document.removeEventListener('click', select); document.removeEventListener('keydown', select)
+          document.removeEventListener('pointerdown', timelineDown); document.removeEventListener('pointerup', timelineUp)
+          document.removeEventListener('pointercancel', timelineCancel)
+        }
+      }, [sessionId])
+      return h('span', { ref: marker, hidden: !actions && !status, style: { display: 'inline-flex', gap: 6, alignItems: 'center', whiteSpace: 'nowrap' } },
+        actions && !remote ? h('button', { type: 'button', 'aria-pressed': split, title: split ? 'Close split Replay' : 'Show Trajectory and Replay together',
+          onClick: () => split ? setSplit(false) : openSplit(), style: { border: '1px solid var(--dsw-alias-border-default, #ccc)', background: split ? 'var(--dsw-alias-interactive-bg-hover, #eae5ff)' : 'transparent', color: 'inherit', borderRadius: 5, padding: '4px 7px', cursor: 'pointer', fontSize: 12 } }, split ? 'Close split' : 'Split view') : null,
+        h('span', { role: 'status', title: status, hidden: !status, style: { fontSize: 11 } }, status))
+    }
+
+    function GraphMap({ sessionId, useSessions, useSession, useProjection, context, openView }) {
+      const listedDirectory = useSessions(sessions =>
+        sessions.projectionsBySession?.[sessionId]?.values?.workingDirectory
+        ?? sessions.byId[sessionId]?.projectionValues?.workingDirectory
+        ?? sessions.byId[sessionId]?.cwd)
+      const directory = useProjection('workingDirectory') ?? listedDirectory
+      const host = useProjection('workingDirectoryHost')
+      const frame = useRef(null)
+      const listedRunning = useSessions(sessions => sessions.byId[sessionId]?.running ?? false)
+      const running = useSession?.(session => session.running) ?? listedRunning
+      const outline = useProjection('turnOutline')
+      const turn = Array.isArray(outline) ? outline.at(-1)?.seq ?? null : null
+      const task = useRef(null)
+      task.current = { kind: 'ai-infra-graph-task', sessionId, running, turn }
+      const sendTask = () => frame.current?.contentWindow?.postMessage(task.current, window.location.origin)
+      const sendReplay = () => {
+        if (pendingReplay?.sessionId !== sessionId || Date.now() >= pendingReplay.expires) return
+        frame.current?.contentWindow?.postMessage({ ...pendingReplay, kind: 'ai-infra-graph-replay-focus' }, window.location.origin)
+      }
+      useEffect(sendTask, [running, turn, sessionId, directory])
+      useEffect(() => { jumpListeners.add(sendReplay); return () => jumpListeners.delete(sendReplay) }, [sessionId, directory])
+      useEffect(() => {
+        const focus = () => {
+          if (pendingJump?.sessionId !== sessionId || Date.now() >= pendingJump.expires || typeof openView !== 'function') return
+          const { callId } = pendingJump; pendingJump = undefined
+          openView('trajectory', { kind: 'tool-call', callId })
+        }
+        jumpListeners.add(focus); focus()
+        return () => jumpListeners.delete(focus)
+      }, [sessionId, openView])
+      useEffect(() => {
+        const receive = event => {
+          const message = event.data
+          if (event.origin !== window.location.origin || event.source !== frame.current?.contentWindow || message?.sessionId !== sessionId) return
+          if (message.kind === 'ai-infra-graph-split-open') { splitListeners.get(sessionId)?.(); return }
+          if (message.kind === 'ai-infra-graph-task-request') { sendTask(); return }
+          if (message.kind === 'ai-infra-graph-replay-ready') { sendReplay(); return }
+          if (message.kind === 'ai-infra-graph-replay-accepted') {
+            if (pendingReplay?.sessionId === sessionId && pendingReplay.requestId === message.requestId) pendingReplay = undefined
+            return
+          }
+          if (message.kind === 'ai-infra-graph-trajectory') {
+            const { actionSessionId, callId } = message
+            if (!validSession(actionSessionId) || !validCall(callId)) return
+            let ok = false
+            try {
+              if (actionSessionId === sessionId && typeof openView === 'function') {
+                openView('trajectory', { kind: 'tool-call', callId }); ok = true
+              } else if (actionSessionId !== sessionId) {
+                const workspace = context.get('uiWorkspace')
+                if (typeof workspace?.openSession === 'function') {
+                  pendingJump = { sessionId: actionSessionId, callId, expires: Date.now() + 15000 }
+                  workspace.openSession(actionSessionId); for (const listener of jumpListeners) listener(); ok = true
+                }
+              }
+            } catch { pendingJump = undefined }
+            event.source.postMessage({ kind: 'ai-infra-graph-trajectory-result', sessionId, ok }, event.origin)
+            return
+          }
+          addGraphDraft(context, sessionId, event)
+        }
+        window.addEventListener('message', receive)
+        return () => window.removeEventListener('message', receive)
+      }, [sessionId, directory, context, openView])
+      const style = { width: '100%', height: '100%', minHeight: 0, border: 0, display: 'block' }
+      if (host) return h('div', { style: { padding: 24 } }, 'Graph Map is available for local workspaces.')
+      if (!directory) return h('div', { role: 'status', style: { padding: 24 } }, 'Waiting for the project directory…')
+      const url = new URL('ai-infra/graph-map/sessions/' + encodeURIComponent(sessionId) + '/', document.baseURI)
+      return h('iframe', { ref: frame, key: JSON.stringify([sessionId, directory]), title: 'Graph Map', src: url.href, onLoad: () => { sendTask(); sendReplay() }, style })
+    }
+
+    function apply(ctx) {
+      ctx.slots.inject('conversation.view', () => ctx.slots.register({
+        name: 'conversation.view', id: 'ai-infra-graph-map', order: 20,
+        label: () => 'Graph Map',
+      }, props => h(GraphMap, { ...props, context: ctx })))
+      ctx.slots.inject('conversation.session.header.utilities', () => {
+        const store = ctx.slots.entriesOfSlot?.('conversation.session')?.[0]?.store
+        return ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'ai-infra-graph-trajectory-relay', ...(store ? { store } : {}),
+        }, props => h(TrajectoryRelay, { ...props, context: ctx }))
+      })
+    }
+    return { inject, apply }
+  },
+})

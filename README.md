@@ -1,6 +1,6 @@
 # ai-infra-plugins
 
-Standalone, cross-platform **Claude Code (`2.1.278`+)**, **Codex CLI (`0.169.0`)**, **Google Antigravity Extensions**, and **Claude Desktop (`.mcpb`)** plugin suite & marketplace extracted from `AI-Infrastructure` (`PR #98–#112`).
+Standalone, cross-platform **Claude Code (`2.1.278`+)**, **Codex CLI (`0.169.0`)**, **Google Antigravity Extensions**, **DeepSeek Harness (`0.3.0-rc.4`)**, and **Claude Desktop (`.mcpb`)** plugin suite & marketplace extracted from `AI-Infrastructure` (`PR #98–#112`).
 
 Every plugin in `./plugins/` and native extension in `./antigravity/` is self-contained (zero path/runtime dependencies back to `AI-Infrastructure`, zero `target/` or root `CLAUDE.md`), ships stripped Linux x86_64 Rust binaries in `bin/`, exposes a stdio JSON-RPC `2025-06-18` MCP server (`<bin> mcp`), and shares uniform `plugin-cwd` guardrails across Claude, Codex, and Antigravity (`~/.gemini/config/plugins/<name>/`).
 
@@ -19,6 +19,7 @@ Every plugin in `./plugins/` and native extension in `./antigravity/` is self-co
 
 > Подробный архитектурный анализ и матрица декуплинга (`PR #98–#112`, на русском): [`ANALYSIS.md`](./ANALYSIS.md).  
 > Native Antigravity Extensions catalog, zip builder, and hook/agent mapping: [`antigravity/README.md`](./antigravity/README.md).
+> [DeepSeek Harness installation, profiles and hook behavior](./deepseek/README.md) cover the seven native Cordis bundles.
 
 ## Standalone GitHub Repositories & Releases
 
@@ -30,6 +31,23 @@ Every plugin in `./plugins/` and native extension in `./antigravity/` is self-co
 - `skill-foundry`: <https://github.com/Alex-Caepio/skill-foundry>
 - `agent-guardrails`: <https://github.com/Alex-Caepio/agent-guardrails>
 - `skillcache`: <https://github.com/Alex-Caepio/skillcache>
+
+## DeepSeek Harness (`deepseek/`)
+
+On Linux x86-64, use Node.js, GNU tar, `dsh` and pnpm. The installer uses the [native DSH bundle format](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md). It installs `ai-infra-mod` by default, with 80 on-demand MCP tools, 19 skills and lifecycle hooks.
+
+```bash
+# From this checkout
+./deepseek/build-deepseek.mjs --install --profile web
+
+# Launch from the root of the project to work on
+cd /path/to/project
+AI_INFRA_ROOT="$PWD" dsh web
+```
+
+For individual modules, select one or more with `--plugin` in a profile without the suite. All six together expose 79 MCP tools and 52 skills. See the [DeepSeek guide](./deepseek/README.md) for setup without a global CLI, removal, workspace scope and offline verification.
+
+The Web UI registers conversation tabs for all six subsystems beside Chat and Trajectory. Graph Map includes its existing interactive WASM explorer. System Orchestration, Context Graph, Skill Foundry, Agent Guardrails and SkillCache provide project-scoped dashboards backed by their respective MCP engines.
 
 ## Google Antigravity Extensions (`antigravity/`)
 
