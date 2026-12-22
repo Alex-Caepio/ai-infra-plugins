@@ -2344,8 +2344,8 @@ fn a_link_of_the_map_is_selected_and_its_window_shows_only_what_makes_it_up() {
         "4 links: 3 read from the code, 1 guessed by name · 3 names in 2 files use 2 names"
     );
     assert_eq!(link_note(&view), "");
-    // The picture: a frame for each file, a box for each name, a curve
-    // for each link, and no link to select further.
+    // The picture includes a frame for each file, a box for each name,
+    // and a curve with an explanation hit area for each link.
     let html = link_canvas(&view, "");
     assert_eq!(html.matches("<rect class=\"graph-map-frame\"").count(), 3);
     assert_eq!(html.matches("data-action=\"graph-link-node\"").count(), 5);
@@ -2360,7 +2360,9 @@ fn a_link_of_the_map_is_selected_and_its_window_shows_only_what_makes_it_up() {
             .count(),
         1
     );
-    assert!(!html.contains("graph-map-hit") && !html.contains("graph-map-link"));
+    assert_eq!(html.matches("class=\"graph-map-hit\"").count(), 4);
+    assert_eq!(html.matches("data-explain-kind=\"link\"").count(), 4);
+    assert!(!html.contains("data-action=\"graph-map-link\""));
     assert!(html.contains("title=\"src/Order/Notifier.php\">Notifier.php</span>"));
     assert!(html.contains("<title>Order uses Cart · imports from</title>"));
     assert!(html.contains("<title>Order uses Cart.add&lt;T&gt;() · calls, guessed by name</title>"));
@@ -2541,11 +2543,12 @@ fn what_the_pointer_rests_on_is_lit_with_what_it_is_linked_to() {
     let link = link_canvas(&link_view(), "");
     assert!(link.contains("class=\"graph-map-node\" data-n=\"0\" data-action=\"graph-link-node\" data-payload=\"&quot;src/Order/Order.php#L3:Order&quot;\""));
     assert!(link.contains("class=\"graph-map-node\" data-n=\"4\" data-action=\"graph-link-node\" data-payload=\"&quot;src/Cart/Cart.php#L20:.add&lt;T&gt;()&quot;\""));
-    // The guessed one twice: the link, and its middle drawn over it.
+    // Each link has a visible stroke and a hit area, plus the hollow
+    // middle for the guessed link.
     assert_eq!(
         ["0 3", "0 4", "1 3", "2 3"]
             .map(|ends| link.matches(&format!(" data-ends=\"{ends}\" ")).count()),
-        [1, 2, 1, 1]
+        [2, 3, 2, 2]
     );
 }
 const TOTAL: &str = "src/Cart/Cart.php#L19:.total()";
@@ -7052,7 +7055,7 @@ fn canvas_with_overlays_renders_distinct_markers_attributes_and_breakdowns() {
         8
     );
     assert!(html.contains(
-        "marker-end=\"url(#session-graph-arrow)\"><title>A uses B · 3 links · calls 2, imports 1</title>"
+        "marker-end=\"url(#session-graph-arrow)\" data-explain-kind=\"link\" data-payload=\"{&quot;from&quot;:&quot;src/A.php&quot;,&quot;to&quot;:&quot;src/B.php&quot;}\"><title>A uses B · 3 links · calls 2, imports 1</title>"
     ));
     assert!(html.contains(
         "data-action=\"graph-map-link\" data-payload=\"{&quot;from&quot;:&quot;src/A.php&quot;,&quot;to&quot;:&quot;src/B.php&quot;}\" role=\"button\" tabindex=\"0\" focusable=\"true\"><title>A uses B · calls 2, imports 1 · select to see what makes up this link</title>"
@@ -7132,6 +7135,8 @@ fn link_canvas_with_renders_kind_markers_and_attributes() {
     }
     assert!(html.contains("<title>A uses helper · imports from</title>"));
     assert!(html.contains("<title>fnA uses CONST_X · uses const</title>"));
+    assert_eq!(html.matches("data-explain-kind=\"link\"").count(), 7);
+    assert!(html.contains("data-payload=\"{&quot;from&quot;:&quot;src/A.php#L10:.fnA()&quot;,&quot;to&quot;:&quot;src/B.php#L1:helper()&quot;}\""));
 }
 
 #[test]
@@ -10403,4 +10408,24 @@ fn auto_lod_defaults_true_on_fresh_and_normalized_embedded_states() {
         emb_url.contains("lod=crate") && emb_url.contains("min_weight=2"),
         "expected fresh embedded surface at 0.25 scale to enable auto_lod: {emb_url}"
     );
+}
+
+#[test]
+fn modal_zoom_adapts_detail_and_preserves_explicit_expansions() {
+    let state = finder_commit::fresh_modal("");
+    assert_eq!(state["auto_lod"], json!(true));
+    assert_eq!(
+        surfaces::progressive_lod_for_state(&state, Some(0.5)),
+        (Some("folder".into()), None)
+    );
+    let mut expanded = state.clone();
+    expanded["spread"] = json!(["src"]);
+    assert_eq!(surfaces::progressive_lod_for_state(&expanded, Some(0.25)), (None, None));
+    let mut scoped = state.clone();
+    scoped["scope"] = json!("src");
+    assert_eq!(surfaces::progressive_lod_for_state(&scoped, Some(1.7)), (Some("file".into()), None));
+    let mut remembered = state;
+    remembered["auto_lod_level"] = json!("folder");
+    assert_eq!(surfaces::progressive_lod_for_state(&remembered, Some(0.69)), (Some("folder".into()), None));
+    assert_eq!(surfaces::progressive_lod_for_state(&remembered, Some(0.8)), (None, None));
 }

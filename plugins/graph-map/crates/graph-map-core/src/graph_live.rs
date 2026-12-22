@@ -1,5 +1,5 @@
 //! Live prompt target prediction, incremental declaration scanning, and graph focus tracking.
-use crate::{Result, graph_map::Index, StateStore};
+use crate::{Result, StateStore, graph_map::Index};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -19,8 +19,9 @@ const SESSION_FOCUS_PREFIX: &str = "graph_focus.";
 
 const CODE_EXTENSIONS: &[&str] = &[
     "php", "phtml", "inc", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "pyi",
-    "go", "java", "kt", "kts", "cs", "rb", "swift", "scala", "sc", "json", "toml", "md", "css",
-    "html", "sql", "yml", "yaml",
+    "go", "java", "kt", "kts", "cs", "rb", "swift", "scala", "sc", "c", "h", "cc", "cpp", "cxx",
+    "hh", "hpp", "hxx", "ipp", "inl", "tpp", "json", "toml", "md", "css", "html", "sql", "yml",
+    "yaml",
 ];
 
 const STOP_WORDS: &[&str] = &[
@@ -410,10 +411,7 @@ pub fn predict_session_targets(
 }
 
 /// Marks a stored session focus as `"completed"` if it exists and is still active or predicting.
-pub fn complete_stored_session_focus(
-    store: &StateStore,
-    sid: &str,
-) -> Result<Option<GraphFocus>> {
+pub fn complete_stored_session_focus(store: &StateStore, sid: &str) -> Result<Option<GraphFocus>> {
     let Some(mut focus) = session_focus(store, sid)? else {
         return Ok(None);
     };
@@ -1736,6 +1734,9 @@ pub(crate) enum Language {
     Kotlin,
     Swift,
     Scala,
+    C,
+    Cpp,
+    Sql,
 }
 
 pub(crate) fn detect_language(rel_path: &str) -> Option<Language> {

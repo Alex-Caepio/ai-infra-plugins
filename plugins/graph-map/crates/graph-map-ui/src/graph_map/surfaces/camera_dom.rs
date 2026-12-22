@@ -167,6 +167,9 @@ pub(in crate::graph_map) fn apply_surface_camera(surface: MapSurface, cam: &Came
     apply_surface_plane_transform(surface, cam);
     if !surface.embedded {
         dom::set_checked("graph-map-fit", cam.fit_mode);
+        if open() {
+            dom::later("graph-map-save-view", 300, super::workbench::persist_modal_view);
+        }
         return;
     }
     let prefix = surface.id_prefix;
@@ -268,6 +271,9 @@ pub(in crate::graph_map) fn zoom_surface_camera_to_bbox(
 }
 fn maybe_schedule_auto_lod_reload(surface: MapSurface, prev_scale: f64, next_scale: f64) {
     let st = surface_state(surface);
+    if !m::yes(&st["auto_lod"]) {
+        return;
+    }
     let view = m::data(surface.view_key);
     if super::state_urls::should_trigger_auto_lod_reload(&st, &view, prev_scale, next_scale) {
         #[cfg(target_arch = "wasm32")]
@@ -321,6 +327,7 @@ pub(in crate::graph_map) fn zoom_surface_camera_at(
     let (vw, vh, measured) = viewport_size(surface.canvas);
     cam.needs_measure = !measured;
     let anchor = anchor.unwrap_or((vw / 2.0, vh / 2.0));
+    m::set(&format!("{}-zoom-anchor", surface.id_prefix), json!([anchor.0, anchor.1]));
     cam.apply_viewport_cam(graph_viewport::zoom_at(
         cam.viewport_cam(),
         anchor,
@@ -336,7 +343,12 @@ pub(in crate::graph_map) fn zoom_surface_camera_at(
     st["fit"] = json!(false);
     save_surface_state(surface, &st);
     save_surface_camera(surface, &cam);
-    apply_surface_camera(surface, &cam);
+    // Keep every input's anchored camera calculation, but redraw only the
+    // latest camera once per frame on high-frequency trackpad/wheel events.
+    let frame_key = format!("{}-zoom-render", surface.id_prefix);
+    dom::schedule_frame(&frame_key, move || {
+        apply_surface_camera(surface, &load_surface_camera(surface));
+    });
     maybe_schedule_auto_lod_reload(surface, prev_scale, next_scale);
 }
 pub(in crate::graph_map) fn reset_surface_camera_100(surface: MapSurface) {

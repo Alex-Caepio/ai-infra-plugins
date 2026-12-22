@@ -18,17 +18,22 @@ use std::{
 };
 use tree_sitter::{Language as TsLanguage, Node, Parser};
 
+mod c_family;
+mod cross_language;
 mod php;
 mod polyglot;
 mod python;
 mod rust_lang;
+mod semantic_sites;
 mod semantics;
+mod sql;
 #[cfg(test)]
 mod tests;
 mod ts_js;
 
 pub(crate) use self::semantics::normalize_route_contract;
 use self::{
+    c_family::extract_c_family,
     php::{collect_blade_identifiers, extract_blade, extract_php},
     polyglot::{
         extract_csharp, extract_go, extract_java, extract_kotlin, extract_ruby, extract_scala,
@@ -75,6 +80,9 @@ pub(crate) enum AstGrammar {
     Kotlin,
     Swift,
     Scala,
+    C,
+    Cpp,
+    Sql,
 }
 
 impl AstGrammar {
@@ -82,7 +90,11 @@ impl AstGrammar {
         if is_blade_template(rel_path) {
             return Some(Self::Blade);
         }
-        let ext = rel_path.rsplit_once('.')?.1.to_ascii_lowercase();
+        let raw_ext = rel_path.rsplit_once('.')?.1;
+        if matches!(raw_ext, "C" | "H") {
+            return Some(Self::Cpp);
+        }
+        let ext = raw_ext.to_ascii_lowercase();
         match ext.as_str() {
             "php" | "phtml" | "inc" => Some(Self::Php),
             "rs" => Some(Self::Rust),
@@ -97,6 +109,11 @@ impl AstGrammar {
             "kt" | "kts" => Some(Self::Kotlin),
             "swift" => Some(Self::Swift),
             "scala" | "sc" => Some(Self::Scala),
+            "c" => Some(Self::C),
+            "sql" => Some(Self::Sql),
+            "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "ipp" | "inl" | "tpp" => {
+                Some(Self::Cpp)
+            }
             _ => None,
         }
     }
@@ -114,6 +131,9 @@ impl AstGrammar {
             Self::Kotlin => Language::Kotlin,
             Self::Swift => Language::Swift,
             Self::Scala => Language::Scala,
+            Self::C => Language::C,
+            Self::Cpp => Language::Cpp,
+            Self::Sql => Language::Sql,
         }
     }
 
@@ -133,6 +153,9 @@ impl AstGrammar {
             Self::Kotlin => "kotlin",
             Self::Swift => "swift",
             Self::Scala => "scala",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Sql => "sql",
         }
     }
 
@@ -158,6 +181,9 @@ impl AstGrammar {
             Self::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
             Self::Swift => tree_sitter_swift::LANGUAGE.into(),
             Self::Scala => tree_sitter_scala::LANGUAGE.into(),
+            Self::C => tree_sitter_c::LANGUAGE.into(),
+            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::Sql => tree_sitter_sequel::LANGUAGE.into(),
         }
     }
 }
@@ -224,6 +250,29 @@ pub(crate) struct SemanticEdge {
     pub evidence: String,
 }
 
+/// A compiler or language-server call target. Positions are one-based lines and zero-based UTF-16 columns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct SemanticCall {
+    pub line: u32,
+    pub column: u32,
+    pub token: String,
+    pub target_file: String,
+    pub target_line: u32,
+    pub target_column: u32,
+    pub target_name: String,
+    pub provider: String,
+    pub possible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SemanticSite {
+    pub line: u32,
+    pub column: u32,
+    pub token: String,
+}
+
+pub(crate) use semantic_sites::semantic_sites;
+
 /// Full per-file intermediate representation produced by tree-sitter AST extraction.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AstFileExtraction {
@@ -236,6 +285,8 @@ pub(crate) struct AstFileExtraction {
     pub imports: Vec<AstImport>,
     pub inheritance: Vec<AstInheritance>,
     pub calls_and_refs: Vec<AstRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_calls: Vec<SemanticCall>,
     pub semantic_edges: Vec<SemanticEdge>,
     #[serde(default)]
     pub test_spans: Vec<(u32, u32)>,
@@ -271,10 +322,19 @@ pub(crate) fn parse_file_ir(rel_path: &str, source: &str) -> Option<AstFileExtra
         AstGrammar::Kotlin => extract_kotlin(&mut ctx, root),
         AstGrammar::Swift => extract_swift(&mut ctx, root),
         AstGrammar::Scala => extract_scala(&mut ctx, root),
+        AstGrammar::C | AstGrammar::Cpp => extract_c_family(&mut ctx, root),
+        AstGrammar::Sql => sql::extract_sql(&mut ctx, root),
     }
     // Extract SQL queries and code identifiers in one combined traversal, anchoring SQL edges
     // to their tightest enclosing declaration from the language extraction above.
-    let mut identifiers = scan_sql_and_identifiers(&mut ctx, root);
+    if grammar != AstGrammar::Sql {
+        cross_language::extract_bridges(&mut ctx, root);
+    }
+    let mut identifiers = if grammar == AstGrammar::Sql {
+        collect_code_identifiers_from_root(root, source)
+    } else {
+        scan_sql_and_identifiers(&mut ctx, root)
+    };
     if grammar == AstGrammar::Blade {
         collect_blade_identifiers(source, &mut identifiers);
     }
@@ -360,7 +420,33 @@ pub(crate) const GRAPH_MANIFEST_FILES: &[&str] = &[
     "package.json",
     "pyproject.toml",
     "go.mod",
+    "go.work",
     "cargo.toml",
+    "rust-project.json",
+    "compile_commands.json",
+    "compile_flags.txt",
+    "pyrightconfig.json",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    ".project",
+    ".classpath",
+    "global.json",
+    "directory.build.props",
+    "directory.build.targets",
+    "gemfile",
+    "gemfile.lock",
+    "package.swift",
+    "package.resolved",
+    "buildserver.json",
+    "build.sbt",
+    "project.scala",
+    "build.properties",
 ];
 
 /// Architecture rules file whose edits alter layer classification without code reparsing.
@@ -373,6 +459,9 @@ pub(crate) fn is_graph_manifest_path(path: &Path) -> bool {
         .is_some_and(|name| {
             let lower = name.to_ascii_lowercase();
             GRAPH_MANIFEST_FILES.contains(&lower.as_str())
+                || [".csproj", ".sln", ".slnx", ".gemspec"]
+                    .iter()
+                    .any(|extension| lower.ends_with(extension))
                 || ((lower.starts_with("tsconfig.") || lower.starts_with("jsconfig."))
                     && lower.ends_with(".json"))
         })
@@ -671,7 +760,27 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    fn into_extraction(self) -> AstFileExtraction {
+    fn into_extraction(mut self) -> AstFileExtraction {
+        {
+            // Overloads and repeated declarations must have distinguishable symbol IDs.
+            let mut counts = BTreeMap::new();
+            for decl in &self.declarations {
+                *counts.entry(decl.entity.id.clone()).or_insert(0usize) += 1;
+            }
+            let mut seen = BTreeMap::new();
+            for decl in &mut self.declarations {
+                if counts.get(&decl.entity.id).copied().unwrap_or(0) > 1 {
+                    let id = format!("{}:L{}", decl.entity.id, decl.start_line);
+                    let count = seen.entry(id.clone()).or_insert(0usize);
+                    *count += 1;
+                    decl.entity.id = if *count == 1 {
+                        id
+                    } else {
+                        format!("{id}:{}", count)
+                    };
+                }
+            }
+        }
         let rel = self.rel_path.clone();
         let declared_members = self
             .declarations
@@ -732,6 +841,7 @@ impl<'a> ExtractCtx<'a> {
             imports: self.imports,
             inheritance: self.inheritance,
             calls_and_refs: self.calls_and_refs,
+            semantic_calls: Vec::new(),
             semantic_edges: self.semantic_edges,
             test_spans,
             identifiers: BTreeSet::new(),

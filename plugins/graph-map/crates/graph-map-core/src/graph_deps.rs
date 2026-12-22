@@ -561,9 +561,85 @@ pub(crate) struct ReexportEntry {
 pub(crate) struct ReexportIndex {
     pub by_file: BTreeMap<String, Vec<ReexportEntry>>,
     pub declared_by_file: BTreeMap<String, BTreeSet<String>>,
+    workspace_symbols: BTreeMap<String, Vec<WorkspaceSymbol>>,
+    workspace_names_by_file: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceSymbol {
+    file: String,
+    kind: String,
+    name: String,
+    parent: Option<String>,
+    has_body: bool,
+    namespace: Option<String>,
+    file_local: bool,
 }
 
 impl ReexportIndex {
+    pub(crate) fn record_workspace_symbol(
+        &mut self,
+        file: &str,
+        kind: &str,
+        name: &str,
+        parent: Option<&str>,
+        has_body: bool,
+        namespace: Option<&str>,
+        file_local: bool,
+    ) {
+        if !matches!(
+            detect_language(file),
+            Some(Language::Rust | Language::Go | Language::C | Language::Cpp)
+        ) {
+            return;
+        }
+        let short = name.rsplit("::").next().unwrap_or(name);
+        self.workspace_names_by_file
+            .entry(file.to_owned())
+            .or_default()
+            .insert(short.to_owned());
+        self.workspace_symbols
+            .entry(short.to_owned())
+            .or_default()
+            .push(WorkspaceSymbol {
+                file: file.to_owned(),
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                parent: parent.filter(|p| *p != file).map(str::to_owned),
+                has_body,
+                namespace: namespace.map(str::to_owned),
+                file_local,
+            });
+    }
+
+    pub(crate) fn remove_workspace_file(&mut self, file: &str) {
+        if let Some(names) = self.workspace_names_by_file.remove(file) {
+            for name in names {
+                if let Some(symbols) = self.workspace_symbols.get_mut(&name) {
+                    symbols.retain(|symbol| symbol.file != file);
+                    if symbols.is_empty() {
+                        self.workspace_symbols.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn replace_workspace_file(&mut self, ir: &AstFileExtraction) {
+        self.remove_workspace_file(&ir.rel_path);
+        for d in &ir.declarations {
+            self.record_workspace_symbol(
+                &ir.rel_path,
+                &d.entity.kind,
+                &d.entity.name,
+                d.entity.parent.as_deref(),
+                !d.body_fingerprint.is_empty(),
+                ir.namespace.as_deref(),
+                d.modifiers.iter().any(|m| m == "file_local"),
+            );
+        }
+    }
+
     /// Builds a `ReexportIndex` by parsing `(rel_path, source)` pairs via AST.
     #[allow(dead_code)]
     pub(crate) fn from_sources(sources: &[(&str, &str)]) -> Self {
@@ -583,13 +659,25 @@ impl ReexportIndex {
             if rel.is_empty() {
                 continue;
             }
-            let decls = index.declared_by_file.entry(rel.clone()).or_default();
             for d in &ir.declarations {
                 if d.entity.parent.as_deref() == Some(rel.as_str())
                     || !matches!(d.entity.kind.as_str(), "method" | "field" | "property")
                 {
-                    decls.insert(d.entity.name.clone());
+                    index
+                        .declared_by_file
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(d.entity.name.clone());
                 }
+                index.record_workspace_symbol(
+                    &rel,
+                    &d.entity.kind,
+                    &d.entity.name,
+                    d.entity.parent.as_deref(),
+                    !d.body_fingerprint.is_empty(),
+                    ir.namespace.as_deref(),
+                    d.modifiers.iter().any(|m| m == "file_local"),
+                );
             }
             for imp in &ir.imports {
                 if !imp.is_reexport {
@@ -1062,7 +1150,10 @@ fn resolve_intra_file_ir_refs(rel_path: &str, ir: &AstFileExtraction, acc: &mut 
         let raw_target = r
             .owner_type
             .as_deref()
-            .filter(|_| r.target_name.starts_with('$'))
+            .filter(|_| {
+                r.target_name.starts_with('$')
+                    || (r.member.is_some() && matches!(ir.language.as_str(), "rust" | "go"))
+            })
             .unwrap_or(&r.target_name)
             .trim();
         let is_self_receiver = matches!(raw_target, "self" | "Self" | "static" | "this" | "$this");
@@ -1222,6 +1313,189 @@ fn resolve_intra_file_ir_refs(rel_path: &str, ir: &AstFileExtraction, acc: &mut 
     }
 }
 
+fn workspace_candidates<'a>(
+    index: &'a ReexportIndex,
+    name: &str,
+    owner: Option<&str>,
+    r: &AstRef,
+) -> Vec<&'a WorkspaceSymbol> {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let Some(symbols) = index.workspace_symbols.get(short) else {
+        return Vec::new();
+    };
+    let matching_kind = |symbol: &WorkspaceSymbol| match r.context.as_str() {
+        "call" => matches!(symbol.kind.as_str(), "function" | "method"),
+        "field" => matches!(symbol.kind.as_str(), "field" | "property" | "const"),
+        _ => matches!(
+            symbol.kind.as_str(),
+            "class" | "struct" | "union" | "enum" | "type" | "trait" | "interface"
+        ),
+    };
+    symbols
+        .iter()
+        .filter(|symbol| {
+            matching_kind(symbol)
+                && if let Some(owner) = owner {
+                    symbol.parent.as_deref().is_some_and(|parent| {
+                        parent == owner
+                            || (!owner.contains("::") && parent.rsplit("::").next() == Some(owner))
+                    })
+                } else {
+                    symbol.parent.is_none()
+                        && (symbol.name == name
+                            || (!name.contains("::")
+                                && symbol.name.rsplit("::").next() == Some(name)))
+                }
+        })
+        .collect()
+}
+
+fn choose_workspace_symbol<'a>(
+    mut candidates: Vec<&'a WorkspaceSymbol>,
+    source: &str,
+) -> Option<&'a WorkspaceSymbol> {
+    candidates.retain(|symbol| !symbol.file_local || symbol.file == source);
+    if candidates.iter().any(|symbol| symbol.has_body) {
+        candidates.retain(|symbol| symbol.has_body);
+    }
+    if candidates.iter().any(|symbol| symbol.file == source) {
+        candidates.retain(|symbol| symbol.file == source);
+    }
+    // Multiple overloads or competing definitions cannot supply a reliable line anchor.
+    (candidates.len() == 1).then(|| candidates[0])
+}
+
+fn add_workspace_ref(acc: &mut DepAccumulator, symbol: &WorkspaceSymbol, r: &AstRef) {
+    let relation = match r.context.as_str() {
+        "call" => "calls",
+        "field" => access_kind(&r.access).unwrap_or("reads"),
+        _ => "uses",
+    };
+    let member = DepMemberRef::basic(
+        &symbol.name,
+        &symbol.kind,
+        symbol.parent.clone(),
+        &r.access,
+        r.line,
+    );
+    acc.add_resolved_members(
+        symbol.file.clone(),
+        relation,
+        &[&symbol.name],
+        &[member],
+        r.line,
+        &r.evidence,
+    );
+}
+
+fn is_c_family(path: &str) -> bool {
+    matches!(detect_language(path), Some(Language::C | Language::Cpp))
+}
+
+fn resolve_c_family_ir(
+    rel: &str,
+    ir: &AstFileExtraction,
+    lookup: &KnownLookup,
+    index: &ReexportIndex,
+    acc: &mut DepAccumulator,
+) {
+    let dir = folder_of(rel);
+    let mut includes = BTreeSet::new();
+    for import in &ir.imports {
+        let target = lookup
+            .resolve_relative(&dir, &import.path)
+            .filter(|path| is_c_family(path))
+            .or_else(|| {
+                let suffix = format!("/{}", import.path);
+                let mut matching = lookup.all_entries().iter().filter(|(path, clean, _)| {
+                    is_c_family(path) && (clean == &import.path || clean.ends_with(&suffix))
+                });
+                let first = matching.next()?;
+                matching.next().is_none().then(|| first.0.clone())
+            });
+        if let Some(target) = target {
+            includes.insert(target.clone());
+            acc.add_resolved(
+                target,
+                "imports",
+                &[&import.path],
+                import.line,
+                &import.evidence,
+            );
+        } else {
+            acc.add_unresolved(&import.path, "imports", &[], import.line, &import.evidence);
+        }
+    }
+    for r in &ir.calls_and_refs {
+        let member = r.member.as_deref();
+        let name = member.unwrap_or(&r.target_name);
+        let mut candidates =
+            workspace_candidates(index, name, member.map(|_| r.target_name.as_str()), r);
+        if member.is_none() && r.context == "call" {
+            if let Some(owner) = r.enclosing_symbol.as_deref() {
+                let implicit = workspace_candidates(index, name, Some(owner), r);
+                if !implicit.is_empty() {
+                    candidates = implicit;
+                }
+            }
+        }
+        candidates.retain(|symbol| is_c_family(&symbol.file));
+        // If a header explicitly declares the referenced symbol, a unique compatible definition
+        // may live in a different directory. Otherwise restrict unqualified names to this directory.
+        let visible_header = candidates
+            .iter()
+            .any(|symbol| includes.contains(&symbol.file));
+        if !visible_header {
+            candidates.retain(|symbol| symbol.file == rel || folder_of(&symbol.file) == dir);
+        } else if let Some(owner) = candidates
+            .iter()
+            .find(|symbol| includes.contains(&symbol.file))
+            .and_then(|symbol| symbol.parent.clone())
+        {
+            candidates.retain(|symbol| symbol.parent.as_deref() == Some(owner.as_str()));
+        }
+        if let Some(symbol) = choose_workspace_symbol(candidates, rel) {
+            add_workspace_ref(acc, symbol, r);
+        }
+    }
+    for inheritance in &ir.inheritance {
+        let reference = AstRef {
+            target_name: inheritance.parent.clone(),
+            context: "parameter_type".to_owned(),
+            access: "type".to_owned(),
+            line: inheritance.line,
+            evidence: inheritance.evidence.clone(),
+            ..AstRef::default()
+        };
+        let candidates = workspace_candidates(index, &inheritance.parent, None, &reference)
+            .into_iter()
+            .filter(|symbol| {
+                is_c_family(&symbol.file)
+                    && (symbol.file == rel
+                        || folder_of(&symbol.file) == dir
+                        || includes.contains(&symbol.file))
+            })
+            .collect();
+        if let Some(symbol) = choose_workspace_symbol(candidates, rel) {
+            let member = DepMemberRef::basic(
+                &symbol.name,
+                &symbol.kind,
+                symbol.parent.clone(),
+                &inheritance.kind,
+                inheritance.line,
+            );
+            acc.add_resolved_members(
+                symbol.file.clone(),
+                &inheritance.kind,
+                &[&symbol.name],
+                &[member],
+                inheritance.line,
+                &inheritance.evidence,
+            );
+        }
+    }
+}
+
 fn extract_file_deps_from_ir_inner(
     rel_path: &str,
     ir: &AstFileExtraction,
@@ -1250,16 +1524,27 @@ fn extract_file_deps_from_ir_inner(
             resolve_ts_js_ir(&rel, ir, &lookup, manifests_opt, reexports_opt, &mut acc)
         }
         Language::Python => resolve_python_ir(&rel, ir, &lookup, manifests_opt, &mut acc),
-        Language::Go => resolve_go_ir(&rel, ir, &lookup, manifests_opt, &mut acc),
+        Language::Go => resolve_go_ir(&rel, ir, &lookup, manifests_opt, reexports_opt, &mut acc),
+        Language::C | Language::Cpp => {
+            let local;
+            let index = if let Some(index) = reexports_opt {
+                index
+            } else {
+                local = ReexportIndex::from_extractions(std::slice::from_ref(ir));
+                &local
+            };
+            resolve_c_family_ir(&rel, ir, &lookup, index, &mut acc);
+        }
         Language::Java | Language::Kotlin | Language::Scala => {
             resolve_jvm_ir(&rel, ir, lang, &lookup, &mut acc)
         }
         Language::CSharp => resolve_csharp_ir(&rel, ir, &lookup, &mut acc),
         Language::Ruby => resolve_ruby_ir(&rel, ir, &lookup, &mut acc),
         Language::Swift => resolve_swift_ir(&rel, ir, &lookup, &mut acc),
+        Language::Sql => {}
     }
 
-    if include_self {
+    if include_self && !matches!(lang, Language::C | Language::Cpp) {
         resolve_intra_file_ir_refs(&rel, ir, &mut acc);
     }
 
@@ -3476,12 +3761,6 @@ fn resolve_rust_ir(
     }
 
     for r in &ir.calls_and_refs {
-        if r.context == "call"
-            && let Some(ref mem) = r.member
-            && is_rust_std_trait_method(mem)
-        {
-            continue;
-        }
         // For qualified paths like `crate::security::signer::Signer::new`, resolve owner part first.
         let lookup_expr = if r.is_static && r.member.is_some() && r.target_name.contains("::") {
             r.target_name
@@ -3491,7 +3770,46 @@ fn resolve_rust_ir(
         } else {
             r.target_name.as_str()
         };
-        let Some((target, canon)) = resolve_rs_sym(lookup_expr) else {
+        let resolved = resolve_rs_sym(lookup_expr);
+        if let Some(index) = reexports_opt {
+            let (name, owner) = if let Some(owner) = r.owner_type.as_deref() {
+                let canonical = resolved
+                    .as_ref()
+                    .map(|(_, name)| name.as_str())
+                    .unwrap_or(owner);
+                (
+                    r.member.as_deref().unwrap_or(&r.target_name),
+                    Some(canonical),
+                )
+            } else {
+                (
+                    r.member
+                        .as_deref()
+                        .or_else(|| resolved.as_ref().map(|(_, name)| name.as_str()))
+                        .unwrap_or(&r.target_name),
+                    None,
+                )
+            };
+            let candidates = workspace_candidates(index, name, owner, r)
+                .into_iter()
+                .filter(|symbol| {
+                    detect_language(&symbol.file) == Some(Language::Rust)
+                        && if let Some((target, _)) = &resolved {
+                            &symbol.file == target
+                        } else {
+                            symbol.file == rel_path
+                        }
+                })
+                .collect();
+            if let Some(symbol) = choose_workspace_symbol(candidates, rel_path) {
+                add_workspace_ref(acc, symbol, r);
+                continue;
+            }
+        }
+        if r.context == "call" && r.member.as_deref().is_some_and(is_rust_std_trait_method) {
+            continue;
+        }
+        let Some((target, canon)) = resolved else {
             continue;
         };
         let parent_opt = r.owner_type.clone().or_else(|| {
@@ -4056,6 +4374,7 @@ fn resolve_go_ir(
     ir: &AstFileExtraction,
     lookup: &KnownLookup,
     manifests_opt: Option<&ManifestIndex>,
+    reexports_opt: Option<&ReexportIndex>,
     acc: &mut DepAccumulator,
 ) {
     let dir = folder_of(rel_path);
@@ -4083,6 +4402,43 @@ fn resolve_go_ir(
         }
     }
     for r in &ir.calls_and_refs {
+        if let Some(index) = reexports_opt {
+            let (owner, name, package) = if let Some(ty) = r.owner_type.as_deref() {
+                let (package, owner) = ty
+                    .rsplit_once('.')
+                    .map_or((None, ty), |(pkg, name)| (Some(pkg), name));
+                (
+                    Some(owner),
+                    r.member.as_deref().unwrap_or(&r.target_name),
+                    package,
+                )
+            } else if let Some(member) = r.member.as_deref() {
+                (None, member, Some(r.target_name.as_str()))
+            } else {
+                (None, r.target_name.as_str(), None)
+            };
+            let candidates = workspace_candidates(index, name, owner, r)
+                .into_iter()
+                .filter(|symbol| {
+                    detect_language(&symbol.file) == Some(Language::Go)
+                        && if let Some(package) = package {
+                            pkg_aliases
+                                .get(package)
+                                .is_some_and(|files| files.contains(&symbol.file))
+                        } else {
+                            folder_of(&symbol.file) == dir && symbol.namespace == ir.namespace
+                        }
+                })
+                .collect();
+            if let Some(symbol) = choose_workspace_symbol(candidates, rel_path) {
+                add_workspace_ref(acc, symbol, r);
+                continue;
+            }
+            // A typed receiver is not a package alias or a filename guess.
+            if r.owner_type.is_some() {
+                continue;
+            }
+        }
         let targets = if let Some(pkg_files) = pkg_aliases.get(&r.target_name) {
             if let Some(ref mem) = r.member {
                 let mem_lower = mem.to_ascii_lowercase();

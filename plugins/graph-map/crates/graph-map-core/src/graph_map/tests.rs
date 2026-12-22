@@ -613,7 +613,7 @@ fn certain_leaves_out_what_the_tool_inferred() {
     assert_eq!(view["certain"], true);
 }
 #[test]
-fn a_filter_and_the_limit_choose_which_children_are_drawn() {
+fn a_filter_and_an_open_directory_draw_all_matching_children() {
     let view = shop().view("shop", "src", None, false, "ma");
     assert_eq!(
         rows(&view, "nodes"),
@@ -631,12 +631,13 @@ fn a_filter_and_the_limit_choose_which_children_are_drawn() {
             .collect::<Vec<_>>();
     let wide = index(json!({"nodes": files, "edges": links}));
     let view = wide.view("wide", "lib", None, false, "");
-    assert_eq!(view["nodes"].as_array().unwrap().len(), SHOWN);
+    assert_eq!(view["nodes"].as_array().unwrap().len(), SHOWN + 5);
     assert_eq!(view["children"].as_u64(), Some(SHOWN as u64 + 5));
     // The most used file comes first, and a link without a confidence was read.
     assert_eq!(view["nodes"][0]["path"], "lib/f00.php");
     assert_eq!(view["totals"]["read"].as_u64(), Some(SHOWN as u64 + 4));
-    assert_eq!(view["between"].as_u64(), Some(SHOWN as u64 - 1));
+    assert_eq!(view["between"].as_u64(), Some(SHOWN as u64 + 4));
+    assert_eq!(view["paging"]["has_more"], false);
 }
 #[test]
 fn a_dense_folder_keeps_the_strongest_uses_of_each_child() {
@@ -893,22 +894,23 @@ fn wheel(folders: usize, files: usize) -> Index {
     index(json!({"directed": false, "nodes": nodes, "links": links}))
 }
 #[test]
-fn a_spread_out_folder_shows_its_most_linked_and_a_full_picture_keeps_the_open_folder() {
+fn manually_spread_folders_show_every_child_and_keep_the_surrounding_links() {
     let index = wheel(1, HELD + 5);
     let view = index.view_with("wheel", "", &["p0".to_owned()], None, false, "");
-    // The frame holds what it can; the open folder keeps its own.
-    assert_eq!(framed(&view), [format!("p0 {HELD}/{}", HELD + 5)]);
+    assert_eq!(framed(&view), [format!("p0 {0}/{0}", HELD + 5)]);
     let places = held(&view);
-    assert_eq!(places.len(), HELD + 2);
+    assert_eq!(places.len(), HELD + 7);
     assert!(places.contains(&"app.rs".to_owned()) && places.contains(&"hub.rs".to_owned()));
     assert!(places.contains(&"p0/f00.rs in p0".to_owned()));
-    assert!(!places.contains(&format!("p0/f{:02}.rs in p0", HELD)));
+    assert!(places.contains(&format!("p0/f{:02}.rs in p0", HELD + 4)));
+    assert_eq!(view["edges"].as_array().unwrap().len(), HELD + 6);
+    assert_eq!(view["paging"]["has_more"], false);
     assert_eq!(
         (&view["children"], &view["matching"]),
         (&json!(HELD + 7), &json!(HELD + 7))
     );
-    // More is spread out than a picture holds: the frames fill their
-    // share, and what the open folder itself holds is still there.
+    // Explicitly expanded folders can exceed the old graph-wide spread
+    // budget while retaining their neighbors and all connections.
     let folders = SPREAD / HELD;
     let index = wheel(folders, HELD);
     let all = (0..folders)
@@ -916,9 +918,32 @@ fn a_spread_out_folder_shows_its_most_linked_and_a_full_picture_keeps_the_open_f
         .collect::<Vec<_>>();
     let view = index.view_with("wheel", "", &all, None, false, "");
     let places = held(&view);
-    assert_eq!(places.len(), SPREAD - OWN + 2);
+    assert_eq!(places.len(), folders * HELD + 2);
     assert!(places.contains(&"app.rs".to_owned()) && places.contains(&"hub.rs".to_owned()));
-    assert_eq!(framed(&view).len(), (SPREAD - OWN) / HELD);
+    assert_eq!(framed(&view).len(), folders);
+    assert_eq!(view["edges"].as_array().unwrap().len(), folders * HELD + 1);
+    assert_eq!(view["paging"]["has_more"], false);
+}
+
+#[test]
+fn expanded_dense_directory_keeps_every_dependency() {
+    let files = 29;
+    let nodes = (0..files)
+        .map(|at| json!({"id": format!("n{at}"), "source_file": format!("entities/f{at:02}.rs")}))
+        .collect::<Vec<_>>();
+    let mut links = Vec::new();
+    for from in 0..files {
+        for to in (0..files).filter(|to| *to != from) {
+            links.push(json!({"source": format!("n{from}"), "target": format!("n{to}"), "relation": "calls", "confidence": "EXTRACTED"}));
+        }
+    }
+    let index = index(json!({"nodes": nodes, "links": links}));
+    let view = index.view_with("dense", "", &["entities".to_owned()], None, false, "");
+    assert_eq!(view["nodes"].as_array().unwrap().len(), files);
+    assert_eq!(framed(&view), ["entities 29/29"]);
+    assert_eq!(view["edges"].as_array().unwrap().len(), files * (files - 1));
+    assert_eq!(view["backbone"], false);
+    assert_eq!(view["paging"]["has_more"], false);
 }
 /// One end of a looked-into link: each file with the names drawn in it.
 fn end(view: &Value, side: &str) -> Vec<String> {
@@ -6318,13 +6343,13 @@ fn what_a_search_found_is_selected_in_the_picture_it_lies_in() {
 #[test]
 fn a_selected_place_is_drawn_whatever_the_limit_and_the_filter_say() {
     let files = (0..SHOWN + 5)
-        .map(|at| json!({"id": format!("n{at}"), "source_file": format!("lib/f{at:02}.php")}))
+        .map(|at| json!({"id": format!("n{at}"), "source_file": format!("f{at:02}.php")}))
         .collect::<Vec<_>>();
     let links = (1..SHOWN + 5)
-            .map(|at| json!({"source": format!("n{at}"), "target": "n0", "relation": "imports", "source_file": format!("lib/f{at:02}.php")}))
+            .map(|at| json!({"source": format!("n{at}"), "target": "n0", "relation": "imports", "source_file": format!("f{at:02}.php")}))
             .collect::<Vec<_>>();
     let wide = index(json!({"nodes": files, "edges": links}));
-    let last = format!("lib/f{:02}.php", SHOWN + 4);
+    let last = format!("f{:02}.php", SHOWN + 4);
     let paths = |view: &Value| {
         view["nodes"]
             .as_array()
@@ -6334,19 +6359,19 @@ fn a_selected_place_is_drawn_whatever_the_limit_and_the_filter_say() {
             .collect::<Vec<_>>()
     };
     // The last of the files is no one of the most linked.
-    let view = wide.view("wide", "lib", None, false, "");
+    let view = wide.view("wide", "", None, false, "");
     assert!(!paths(&view).contains(&last));
     assert_eq!(view["beyond"], false);
     // Selected, it is drawn beside them, with its link, and the view
     // says that one more is drawn than the limit lets.
-    let view = wide.view("wide", "lib", Some(&last), false, "");
+    let view = wide.view("wide", "", Some(&last), false, "");
     assert_eq!(view["beyond"], true);
     assert_eq!(paths(&view).len(), SHOWN + 1);
     assert_eq!(paths(&view).last(), Some(&last));
     assert_eq!(view["focus"]["path"], json!(last));
-    assert!(rows(&view, "edges").contains(&format!("{last} -> lib/f00.php 1/0")));
+    assert!(rows(&view, "edges").contains(&format!("{last} -> f00.php 1/0")));
     // A filter that leaves it out does not hide it.
-    let view = wide.view("wide", "lib", Some(&last), false, "f0");
+    let view = wide.view("wide", "", Some(&last), false, "f0");
     assert_eq!(paths(&view).len(), 11);
     assert_eq!(paths(&view).last(), Some(&last));
     assert_eq!(
@@ -6354,17 +6379,17 @@ fn a_selected_place_is_drawn_whatever_the_limit_and_the_filter_say() {
         (&json!(10), &json!(true))
     );
     // One that is drawn anyway is drawn once.
-    let view = wide.view("wide", "lib", Some("lib/f01.php"), false, "");
+    let view = wide.view("wide", "", Some("f01.php"), false, "");
     assert_eq!(paths(&view).len(), SHOWN);
     assert_eq!(view["beyond"], false);
-    // So it is in a folder that is spread out and shows a part of what
-    // it holds.
+    // An explicitly spread folder already shows all its children.
     let index = wheel(1, HELD + 5);
     let spoke = format!("p0/f{:02}.rs", HELD + 4);
     let spread = ["p0".to_owned()];
     let view = index.view_with("wheel", "", &spread, Some(&spoke), false, "");
     assert!(held(&view).contains(&format!("{spoke} in p0")));
-    assert_eq!(framed(&view), [format!("p0 {}/{}", HELD + 1, HELD + 5)]);
+    assert_eq!(framed(&view), [format!("p0 {0}/{0}", HELD + 5)]);
+    assert_eq!(view["beyond"], false);
     // A place outside the open folder is listed, not drawn.
     let shop = shop();
     let outside = shop.view("shop", "src", Some("tests"), false, "");

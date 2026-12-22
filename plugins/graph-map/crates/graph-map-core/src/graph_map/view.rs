@@ -154,14 +154,20 @@ impl Index {
             return view;
         }
         let owned_spread;
-        let effective_spread = if spread.is_empty()
+        let (effective_spread, limits) = if spread.is_empty()
             && let Some(max_depth) = depth.filter(|&d| d > 1)
             && self.opened(scope).is_none()
         {
             owned_spread = self.spread_under_scope(scope.trim_matches('/'), max_depth - 1, SPREAD);
-            &owned_spread
+            (
+                owned_spread.as_slice(),
+                ViewLimits {
+                    complete_directory: false,
+                    ..NORMAL_LIMITS
+                },
+            )
         } else {
-            spread
+            (spread, NORMAL_LIMITS)
         };
         let mut view = self.view_with_limits_opts(
             project,
@@ -170,7 +176,7 @@ impl Index {
             focus,
             certain,
             filter,
-            NORMAL_LIMITS,
+            limits,
             offset,
             limit,
             depth,
@@ -378,13 +384,16 @@ impl Index {
                 .then(left.cmp(right))
         };
         children.sort_by(busiest);
-        // Each folder shows the most linked of what it holds: the open one
-        // `SHOWN` of them, a spread-out one `HELD`. What was spread out was
-        // asked for, so it is drawn first, and where the picture is full the
-        // open folder shows fewer, though never less than `OWN`.
+        // Opening or explicitly spreading a directory requests its complete
+        // contents. Keep the surrounding siblings too, so no dependency
+        // between the places in that picture is lost to overview limits.
         let mut shown = HashSet::new();
         let mut beyond = false;
         let is_paginated = offset > 0 || limit.is_some();
+        let complete_directory = limits.complete_directory
+            && !is_paginated
+            && (!scope.is_empty()
+                || tallies.iter().any(|(key, tally)| tally.inside && holder(key) != scope));
         if is_paginated {
             let cap = limit.unwrap_or(limits.spread).max(1);
             if let Some(focus_path) = focus
@@ -404,26 +413,30 @@ impl Index {
                 shown.insert(**key);
             }
         } else {
-            let mut drawn: HashMap<&str, usize> = HashMap::new();
-            for framed in [true, false] {
-                let full = if framed {
-                    limits.spread.saturating_sub(limits.own)
-                } else {
-                    limits.spread
-                };
-                for (key, _) in &children {
-                    let folder = holder(key);
-                    if (folder != scope) != framed || shown.len() >= full {
-                        continue;
-                    }
-                    let count = drawn.entry(folder).or_default();
-                    if *count < if framed { limits.held } else { limits.shown } {
-                        *count += 1;
-                        shown.insert(**key);
+            if complete_directory {
+                shown.extend(children.iter().map(|(key, _)| **key));
+            } else {
+                let mut drawn: HashMap<&str, usize> = HashMap::new();
+                for framed in [true, false] {
+                    let full = if framed {
+                        limits.spread.saturating_sub(limits.own)
+                    } else {
+                        limits.spread
+                    };
+                    for (key, _) in &children {
+                        let folder = holder(key);
+                        if (folder != scope) != framed || shown.len() >= full {
+                            continue;
+                        }
+                        let count = drawn.entry(folder).or_default();
+                        if *count < if framed { limits.held } else { limits.shown } {
+                            *count += 1;
+                            shown.insert(**key);
+                        }
                     }
                 }
+                children.retain(|(key, _)| shown.contains(**key));
             }
-            children.retain(|(key, _)| shown.contains(**key));
             // The selected place is drawn whatever the limits and the filter
             // say: it is selected to be seen, and a search of the project leads
             // to places that are not among the most linked of their folder.
@@ -492,7 +505,7 @@ impl Index {
         // Where nearly everything is linked to everything, all links drawn at
         // once say nothing. Each child then keeps its strongest uses; the
         // focus still lists every link.
-        let backbone = between > DENSE * shown.len();
+        let backbone = !complete_directory && between > DENSE * shown.len();
         if backbone {
             let mut kept: HashMap<&str, usize> = HashMap::new();
             edges.retain(|((source, _), _)| {
@@ -501,7 +514,9 @@ impl Index {
                 *count <= STRONGEST
             });
         }
-        edges.truncate(limits.drawn);
+        if !complete_directory {
+            edges.truncate(limits.drawn);
+        }
         let side = |outgoing: bool| {
             let Some(focus) = focus else {
                 return (Vec::new(), 0);

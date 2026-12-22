@@ -563,6 +563,20 @@ pub fn link_canvas_with(view: &V, chosen: &str, impact: Option<&V>, off: &KindsO
             ));
         }
     }
+    // Give each symbol-to-symbol dependency an accessible, wide hit area.
+    // The visible strokes are often too thin to target reliably with a mouse.
+    for (((from, to, edge), wire), kinds) in pairs.iter().zip(&plan.wires).zip(&link_kinds) {
+        if kinds.primary(off).is_none() {
+            continue;
+        }
+        let label = format!("{} uses {}", m::text(&names[*from].0, "name"), m::text(&names[*to].0, "name"));
+        html.push_str(&format!(
+            "<path class=\"graph-map-hit\" data-ends=\"{from} {to}\" d=\"{wire}\" data-explain-kind=\"link\" data-payload=\"{}\" role=\"button\" tabindex=\"0\" focusable=\"true\" aria-label=\"{}\"><title>{}</title></path>",
+            payload(&json!({"from": edge["from"], "to": edge["to"]})),
+            escape(&label),
+            escape(&label),
+        ));
+    }
     html.push_str("</svg>");
     // The head of a frame: the file its names lie in.
     let mut first = 0;

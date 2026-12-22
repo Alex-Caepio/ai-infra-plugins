@@ -148,6 +148,9 @@ pub struct GraphStatusEvent {
     pub removed_files: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false_status")]
     pub full_reload: bool,
+    #[serde(skip_serializing_if = "crate::graph_ir::DependencyChanges::is_empty")]
+    pub dependency_changes: crate::graph_ir::DependencyChanges,
+    pub at: String,
 }
 
 pub(super) fn global_graph_events() -> &'static tokio::sync::broadcast::Sender<GraphStatusEvent> {
@@ -640,6 +643,7 @@ impl Graphs {
             Vec::new(),
             Vec::new(),
             false,
+            crate::graph_ir::DependencyChanges::default(),
         );
     }
 
@@ -682,7 +686,8 @@ impl Graphs {
             message,
             changed_files,
             removed_files,
-            full_reload || overflow,
+            full_reload || overflow || !delta.dependency_changes.is_empty(),
+            delta.dependency_changes.clone(),
         );
     }
 
@@ -699,6 +704,7 @@ impl Graphs {
         changed_files: Vec<String>,
         removed_files: Vec<String>,
         full_reload: bool,
+        dependency_changes: crate::graph_ir::DependencyChanges,
     ) {
         let backend = self
             .setting(project)
@@ -718,6 +724,8 @@ impl Graphs {
             changed_files,
             removed_files,
             full_reload,
+            at: dependency_changes.recorded_at.clone().unwrap_or_else(util::now_millis_rfc3339),
+            dependency_changes,
         };
         let _ = self.events.send(event.clone());
         let _ = global_graph_events().send(event);

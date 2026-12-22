@@ -1132,7 +1132,7 @@ pub fn canvas_with_overlays(
         }
         if !is_dense {
             html.push_str(&format!(
-            "<path class=\"graph-map-edge{state}{}{}{}{}\" data-ends=\"{from} {to}\"{edge_impact_attr}{commit_touched_attr}{edge_diff_attr}{}{}{hidden_attr}{detour_attr} d=\"{}\" data-edge-kind=\"{arrow_kind}\" data-kinds=\"{}\"{multi_attr} stroke=\"url(#{id_prefix}-flow-{}{})\" stroke-width=\"{:.1}\" marker-start=\"url(#{id_prefix}-port{})\" marker-end=\"url(#{id_prefix}-arrow{marker_suffix})\"><title>{told}{}{}{}{breakdown_note}</title></path>",
+            "<path class=\"graph-map-edge{state}{}{}{}{}\" data-ends=\"{from} {to}\"{edge_impact_attr}{commit_touched_attr}{edge_diff_attr}{}{}{hidden_attr}{detour_attr} d=\"{}\" data-edge-kind=\"{arrow_kind}\" data-kinds=\"{}\"{multi_attr} stroke=\"url(#{id_prefix}-flow-{}{})\" stroke-width=\"{:.1}\" marker-start=\"url(#{id_prefix}-port{})\" marker-end=\"url(#{id_prefix}-arrow{marker_suffix})\" data-explain-kind=\"link\" data-payload=\"{}\"><title>{told}{}{}{}{breakdown_note}</title></path>",
             if guess { " graph-map-edge-guess" } else { "" },
             if back { " graph-map-edge-back" } else { "" },
             if against { " graph-map-edge-against" } else { "" },
@@ -1145,6 +1145,7 @@ pub fn canvas_with_overlays(
             if arrow_kind == "calls" { String::new() } else { format!("-{arrow_kind}") },
             width + if guess { 2.0 } else { 0.0 },
             if multi_kind { "-multi" } else { "" },
+            payload(&json!({"from": nodes[from]["path"], "to": nodes[to]["path"]})),
             if !detour_attr.is_empty() {
                 " · on a longer way only"
             } else if back {

@@ -1,8 +1,53 @@
 //! Canonical workspace code file extensions, ignored directory filters, and test-path classifiers.
 
+use std::{collections::BTreeSet, path::Path};
+
+/// Ignored, untracked paths in a Git worktree. Git keeps tracked files eligible
+/// even if an ignore rule matches their name, and collapses ignored directories
+/// so the graph does not have to walk generated caches and nested worktrees.
+#[derive(Default)]
+pub(crate) struct GitIgnoredPaths(BTreeSet<String>);
+
+impl GitIgnoredPaths {
+    pub(crate) fn read(root: &Path) -> Self {
+        let args = [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ];
+        let Ok(output) = crate::util::git_run(root, &args.map(str::to_owned), 5) else {
+            return Self::default();
+        };
+        if output.code != 0 {
+            return Self::default();
+        }
+        Self(
+            output
+                .stdout
+                .split_inclusive(|byte| *byte == 0)
+                .filter_map(|path| std::str::from_utf8(path.strip_suffix(&[0])?).ok())
+                .map(|path| path.trim_end_matches('/'))
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.0.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(i, _)| self.0.contains(&path[..i]))
+    }
+}
+
 pub(crate) const CODE_EXTENSIONS: &[&str] = &[
     "php", "phtml", "inc", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "pyi",
-    "go", "java", "kt", "kts", "cs", "rb", "swift", "scala", "sc",
+    "go", "java", "kt", "kts", "cs", "rb", "swift", "scala", "sc", "c", "h", "cc", "cpp", "cxx",
+    "hh", "hpp", "hxx", "ipp", "inl", "tpp", "sql",
 ];
 
 pub(crate) const TEST_FOLDERS: &[&str] = &[
@@ -40,6 +85,17 @@ pub(crate) const IGNORED_CODE_DIRS: &[&str] = &[
     ".idea",
     ".vscode",
     ".c2p",
+    ".gradle",
+    ".bloop",
+    ".metals",
+    ".scala-build",
+    ".bsp",
+    ".build",
+    ".ruby-lsp",
+    ".jdtls",
+    ".kotlin",
+    ".phpactor",
+    "obj",
 ];
 
 pub(crate) fn is_blade_template(path: &str) -> bool {

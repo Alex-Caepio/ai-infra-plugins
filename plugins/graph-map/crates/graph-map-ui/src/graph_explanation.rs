@@ -47,6 +47,8 @@ const EXPLAINABLE_CANVAS_SELECTOR: &str = concat!(
 const EXPLAINABLE_HIT_SELECTOR: &str = concat!(
     ".graph-map-node, ",
     ".graph-map-hit, ",
+    "[data-action='graph-map-link'], ",
+    "[data-explain-kind='link'], ",
     "[data-explain-services], ",
     ".system-map-node, ",
     ".system-map-edge, ",
@@ -182,6 +184,32 @@ fn find_explainable_hit(
     target: &Element,
     position: Option<(i32, i32)>,
 ) -> Option<ExplainHitSource> {
+    // Dependency rows in the inspector already carry the same directed pair
+    // as the link on the canvas (on the adjacent inspect button for a row).
+    if let Some(side) = target
+        .closest("#graph-map-side, #session-graph-side, #system-member-graph-side, #system-change-graph-side")
+        .ok()
+        .flatten()
+    {
+        let hit = target
+            .closest("[data-action='graph-map-link']")
+            .ok()
+            .flatten()
+            .or_else(|| {
+                target
+                    .closest("[data-action='graph-map-go']")
+                    .ok()
+                    .flatten()?
+                    .parent_element()?
+                    .query_selector("[data-action='graph-map-link']")
+                    .ok()
+                    .flatten()
+            })?;
+        if side.contains(Some(&hit)) {
+            let canvas_id = side.id().strip_suffix("-side")?.to_owned() + "-canvas";
+            return Some(ExplainHitSource::Dom { hit, canvas_id });
+        }
+    }
     let canvas = target.closest(EXPLAINABLE_CANVAS_SELECTOR).ok()??;
     let canvas_id = canvas.id();
     if let Some(hit) = target.closest(EXPLAINABLE_HIT_SELECTOR).ok().flatten() {
@@ -1251,6 +1279,29 @@ fn dismiss_menu_internal(restore_focus: bool) {
 
 fn dismiss_menu() {
     dismiss_menu_internal(false);
+}
+
+pub(crate) fn dismiss_workbench_menu() {
+    dismiss_menu();
+}
+
+pub(crate) fn show_workbench_explanation(subject: &str, status: &str, answer: &str) {
+    if !dialog_open() {
+        stop();
+        m::next(DIALOG);
+        dom::dialog(DIALOG, true);
+    }
+    dom::text("graph-explanation-subject", subject);
+    dom::text("graph-explanation-status", status);
+    dom::error("graph-explanation-error", "");
+    if answer.is_empty() {
+        if let Some(el) = dom::get("graph-explanation-answer") {
+            el.set_inner_html("");
+        }
+        dom::hidden("graph-explanation-answer", true);
+    } else {
+        render_answer_html(answer, false);
+    }
 }
 
 pub fn context_menu(target: &Element, mouse: &MouseEvent) -> bool {

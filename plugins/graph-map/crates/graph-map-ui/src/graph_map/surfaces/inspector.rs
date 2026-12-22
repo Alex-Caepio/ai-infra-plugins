@@ -1007,6 +1007,18 @@ pub fn build_scoped_changes_path_for_state(
     build_scoped_changes_path(scope, target, focus_session, m::yes(&state["notests"]))
 }
 pub(in crate::graph_map) async fn fetch_surface_changes(surface: MapSurface, state: V) {
+    if dom::get(surface.canvas).is_none() {
+        return;
+    }
+    // Opening the normal project overview should be cheap even when the
+    // working tree has a large change set. The Changes lens requests the
+    // catalogue explicitly; selected revisions also retain their diff data.
+    if !surface.embedded
+        && effective_target(&state).is_empty()
+        && m::text(&state, "side_tab") != "changes"
+    {
+        return;
+    }
     let scope = surface_scope(surface);
     if scope.is_empty() {
         m::set(surface.changes_key, V::Null);
@@ -1026,6 +1038,20 @@ pub(in crate::graph_map) async fn fetch_surface_changes(surface: MapSurface, sta
         m::text(&state, "focus_session")
     };
     let url = build_scoped_changes_path_for_state(&scope, &state, &sid);
+    let cached = m::data(surface.changes_key);
+    if cached["request"] == url
+        && (m::yes(&cached["loading"])
+            || cached["data"].is_object() && cached["error"].is_null())
+    {
+        return;
+    }
+    m::set(surface.changes_key, json!({
+        "scope_key": scope_key,
+        "project": scope.project_id(),
+        "target": effective_target,
+        "request": url,
+        "loading": true,
+    }));
     match api::scoped(surface.changes_epoch, &url).await {
         Ok((epoch, doc)) => {
             if !m::current(surface.changes_epoch, epoch)
@@ -1039,9 +1065,13 @@ pub(in crate::graph_map) async fn fetch_surface_changes(surface: MapSurface, sta
                     "scope_key": scope_key,
                     "project": scope.project_id(),
                     "target": effective_target,
+                    "request": url,
                     "data": doc
                 }),
             );
+            let current = surface_state(surface);
+            let view = m::data(surface.view_key);
+            ensure_surface_impact(surface, &current, view.is_object().then_some(&view), false);
             rerender_surface_preserving_camera(surface);
         }
         Err(error) if error.aborted => {}
@@ -1055,6 +1085,7 @@ pub(in crate::graph_map) async fn fetch_surface_changes(surface: MapSurface, sta
                     "scope_key": scope_key,
                     "project": scope.project_id(),
                     "target": effective_target,
+                    "request": url,
                     "error": error.message,
                     "data": {}
                 }),
@@ -1128,9 +1159,20 @@ pub(in crate::graph_map) fn ensure_surface_impact(
     let Some(path) = selected_impact_file(state, view, changes.as_ref()) else {
         return;
     };
+    // The dependency graph already provides reachability for an ordinary
+    // selection. Perform expensive change-impact analysis on demand or when
+    // the selected file is known to have changed.
+    let changed = changes.as_ref().is_some_and(|doc| {
+        m::array(&doc["files"]).iter().any(|file| {
+            normalize_rel_path(&m::text(file, "path")) == path
+        })
+    });
+    if !force && !changed && m::text(state, "side_tab") != "changes" {
+        return;
+    }
     let wanted_key = impact_cache_key(&scope.scope_key(), &path, state);
     let cached = m::data(surface.impact_key);
-    if !force && m::text(&cached, "key") == wanted_key {
+    if m::text(&cached, "key") == wanted_key && (!force || m::yes(&cached["loading"])) {
         return;
     }
     m::set(
@@ -1304,7 +1346,7 @@ pub(in crate::graph_map) fn rerender_surface_preserving_camera(surface: MapSurfa
             );
         }
     } else if open() && view.is_object() {
-        render(&view);
+        render(&view, false);
     }
 }
 
@@ -1472,7 +1514,11 @@ pub(in crate::graph_map) fn map_side_html(
             architecture_side(view),
             found_patterns(view, &unfolded(state, "kinds")),
         )
-    } else if let Some(focused_path) = active_focus.as_deref() {
+    } else if let Some(focused_path) = active_focus.as_deref().filter(|path| {
+        let cached = m::data(surface.impact_key);
+        m::yes(&cached["loading"])
+            && m::text(&cached, "key") == impact_cache_key(&surface_scope(surface).scope_key(), path, state)
+    }) {
         if view["focus"].is_object() {
             format!(
                 "{conf_badge}{}{}{test_back}{action}{scenario_action}{}{}{}{attach}{unpin_btn}{}<p class=\"knowledge-note\">Reading dependency impact…</p>{}{}{}{}{}{}{}",

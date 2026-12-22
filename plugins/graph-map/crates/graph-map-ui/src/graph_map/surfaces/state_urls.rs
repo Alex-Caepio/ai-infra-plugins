@@ -68,6 +68,16 @@ pub(in crate::graph_map) fn surface_changes_doc(surface: MapSurface, state: &V) 
         if scope.is_empty() {
             return None;
         }
+        if let Some(request) = raw["request"].as_str() {
+            let sid = if surface.name == "session" {
+                m::read(|s| s.sid.clone())
+            } else {
+                m::text(state, "focus_session")
+            };
+            if request != super::inspector::build_scoped_changes_path_for_state(&scope, state, &sid) {
+                return None;
+            }
+        }
         let scope_key = scope.scope_key();
         let target = effective_target(state);
         let target_key = if target.is_empty() {
@@ -109,8 +119,8 @@ pub(in crate::graph_map) fn impact_cache_key(scope_key: &str, path: &str, state:
     };
     let certain = if m::yes(&state["certain"]) { "1" } else { "0" };
     format!(
-        "{scope_key}\n{}\n{target}\n{certain}",
-        normalize_rel_path(path)
+        "{scope_key}\n{}\n{target}\n{certain}\n{}",
+        normalize_rel_path(path), m::text(state, "focus_session")
     )
 }
 pub(in crate::graph_map) fn looks_like_file_path(path: &str) -> bool {
@@ -1380,9 +1390,6 @@ fn patch_surface_sse_delta(
 /// of open/mounted surfaces when no pointer pan or pin drag is in progress, keeping
 /// camera and selection intact.
 pub(crate) fn maybe_schedule_idle_refresh(project_id: &str) {
-    if any_graph_drag_active() {
-        return;
-    }
     #[cfg(target_arch = "wasm32")]
     {
         let proj = project_id.to_owned();
@@ -1391,8 +1398,14 @@ pub(crate) fn maybe_schedule_idle_refresh(project_id: &str) {
         } else {
             format!("graph-sse-idle-refresh:{proj}")
         };
+        let pending_key = format!("graph-sse-pending-full:{proj}");
+        let event_key = if proj.is_empty() { "graph-sse-status".to_owned() } else { format!("graph-sse-status:{proj}") };
+        if crate::graph::extract_sse_delta_payload(&m::data(&event_key)).full_reload {
+            m::set(&pending_key, json!(true));
+        }
         dom::later(&timer_key, 250, move || {
             if any_graph_drag_active() {
+                maybe_schedule_idle_refresh(&proj);
                 return;
             }
             let raw_event = if proj.is_empty() {
@@ -1405,7 +1418,9 @@ pub(crate) fn maybe_schedule_idle_refresh(project_id: &str) {
                     m::data("graph-sse-status")
                 }
             };
-            let delta = crate::graph::extract_sse_delta_payload(&raw_event);
+            let mut delta = crate::graph::extract_sse_delta_payload(&raw_event);
+            delta.full_reload |= m::yes(&m::data(&pending_key));
+            m::set(&pending_key, json!(false));
             let delta_meta = if proj.is_empty() {
                 m::data("graph-sse-delta-meta")
             } else {
@@ -1535,7 +1550,11 @@ pub(in crate::graph_map) fn sync_modal_lens_and_display(state: &V, view: &V) {
         .as_str()
         .map(str::trim)
         .filter(|s| matches!(*s, "crate" | "folder" | "file" | "symbol"))
-        .unwrap_or("");
+        .unwrap_or(if m::yes(&state["auto_lod"]) {
+            ""
+        } else {
+            "overview"
+        });
     if dom::value("graph-map-lod") != wanted_lod {
         dom::set_value("graph-map-lod", wanted_lod);
     }
@@ -1636,7 +1655,7 @@ pub(super) fn loaded_view_differs_from_lod(
     let view_lod = view["lod"]
         .as_str()
         .map(str::trim)
-        .filter(|s| matches!(*s, "crate" | "folder"))
+        .filter(|s| matches!(*s, "crate" | "folder" | "file" | "symbol"))
         .map(str::to_owned);
     let view_weight = view["min_weight"].as_u64().filter(|&w| w >= 2);
     (&view_lod, &view_weight) != (&target.0, &target.1)
@@ -1712,12 +1731,27 @@ pub fn progressive_lod_for_state(
         && state["scenario"].is_null()
         && m::text(state, "follow").is_empty()
         && !m::yes(&state["modules"])
-        && !m::yes(&state["history"]);
-    if no_submode && m::text(state, "scope").is_empty() && m::text(state, "focus").is_empty() {
-        if scale < 0.35 {
+        && !m::yes(&state["history"])
+        && !m::yes(&state["whole"])
+        && unfolded(state, "spread").is_empty();
+    let previous = m::text(state, "auto_lod_level");
+    if no_submode && m::text(state, "focus").is_empty() {
+        let scope = m::text(state, "scope");
+        if !scope.is_empty() {
+            // Opening a file already exposes its symbols. Within a folder
+            // progressively expose files, while preserving manual expansions.
+            let threshold = if previous == "file" { 1.15 } else { 1.5 };
+            if scale >= threshold && !looks_like_file_path(&scope) {
+                return (Some("file".to_owned()), None);
+            }
+            return (None, None);
+        }
+        let crate_threshold = if previous == "crate" { 0.42 } else if previous == "folder" { 0.31 } else { 0.35 };
+        let folder_threshold = if previous == "folder" || previous == "crate" { 0.74 } else { 0.65 };
+        if scale < crate_threshold {
             return (Some("crate".to_owned()), Some(2));
         }
-        if scale < 0.65 {
+        if scale < folder_threshold {
             return (Some("folder".to_owned()), None);
         }
     }

@@ -5,7 +5,7 @@
 //! or from in-memory `(rel_path, content)` pairs (`ManifestIndex::from_texts`), and
 //! resolves cross-file imports against `known_files`.
 
-use crate::graph_live::clean_rel_key;
+use crate::{graph::file_types::GitIgnoredPaths, graph_live::clean_rel_key};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -121,6 +121,7 @@ impl ManifestIndex {
         let Ok(real_root) = fs::canonicalize(root) else {
             return Self::default();
         };
+        let ignored = GitIgnoredPaths::read(&real_root);
         let mut index = Self::default();
         let mut queue = VecDeque::new();
         queue.push_back(real_root.clone());
@@ -150,6 +151,15 @@ impl ManifestIndex {
                 if meta.file_type().is_symlink() {
                     continue;
                 }
+                let Ok(rel_buf) = path.strip_prefix(&real_root) else {
+                    continue;
+                };
+                let Some(rel) = normalize_path_buf(rel_buf) else {
+                    continue;
+                };
+                if ignored.contains(&rel) {
+                    continue;
+                }
                 if meta.is_dir() {
                     if !IGNORED_DIRS.contains(&name_str.as_ref()) {
                         queue.push_back(path);
@@ -162,12 +172,6 @@ impl ManifestIndex {
                 {
                     continue;
                 }
-                let Ok(rel_buf) = path.strip_prefix(&real_root) else {
-                    continue;
-                };
-                let Some(rel) = normalize_path_buf(rel_buf) else {
-                    continue;
-                };
                 let Some(text) = read_bounded_manifest_file(&path, MAX_MANIFEST_BYTES) else {
                     continue;
                 };

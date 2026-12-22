@@ -101,6 +101,10 @@ pub fn router(engine: Arc<Engine>, selected: Option<String>) -> Router {
         .route("/api/projects", post(post_projects))
         .route("/api/projects/{project_id}/graph", get(get_graph_status).post(post_graph_act))
         .route("/api/projects/{project_id}/graph/map", get(get_graph_map))
+        .route("/api/projects/{project_id}/graph/dependency-history", get(get_dependency_history))
+        .route("/api/projects/{project_id}/graph/task-records", get(get_graph_tasks))
+        .route("/api/projects/{project_id}/graph/task-comparison", post(post_task_comparison))
+        .route("/api/projects/{project_id}/graph/task-capture", post(post_task_capture))
         .route("/api/projects/{project_id}/graph/find", get(get_graph_find))
         .route("/api/projects/{project_id}/graph/changes", get(get_graph_changes))
         .route("/api/projects/{project_id}/graph/file-impact", get(get_graph_file_impact))
@@ -395,8 +399,48 @@ async fn get_events_stream(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(event_stream))
+        .body(Body::from_stream(futures_util::StreamExt::chain(
+            stream::once(async { Ok::<Bytes, Infallible>(Bytes::from_static(b": connected\n\n")) }),
+            event_stream,
+        )))
         .map_err(|_| ApiError(GraphError::unavailable("Could not start SSE stream.")))
+}
+
+async fn get_dependency_history(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    check_allowed_query(&query, &["before", "since", "after_id", "through_id", "limit"])?;
+    state.engine.store.project(&project)?;
+    let before = query.get("before").map(|v| v.parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(|| GraphError::invalid("Invalid history cursor."))).transpose()?;
+    let limit = query.get("limit").map(|v| v.parse::<usize>().ok().filter(|n| (1..=100).contains(n)).ok_or_else(|| GraphError::invalid("Invalid history page size."))).transpose()?.unwrap_or(25);
+    let since = query.get("since").map(String::as_str);
+    if since.is_some_and(|v| v.len() > 40) {
+        return Err(GraphError::invalid("Invalid history start time.").into());
+    }
+    let cursor = |name| query.get(name).map(|v| v.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| GraphError::invalid("Invalid history boundary."))).transpose();
+    let value = graph_map_core::graph_ir::dependency_history_page(&state.engine.store.state, &project, before, since, cursor("after_id")?, cursor("through_id")?, limit)?;
+    Ok(Json(value))
+}
+
+async fn get_graph_tasks(State(state): State<AppState>, AxumPath(project): AxumPath<String>) -> std::result::Result<Json<Value>, ApiError> {
+    state.engine.store.project(&project)?;
+    Ok(Json(graph_map_core::graph_ir::graph_tasks(&state.engine.store.state, &project)?))
+}
+
+async fn post_task_comparison(State(state): State<AppState>, AxumPath(project): AxumPath<String>, headers: HeaderMap, Json(task): Json<graph_map_core::graph_ir::GraphTask>) -> std::result::Result<Json<Value>, ApiError> {
+    verify_csrf(&headers, &state)?;
+    state.engine.store.project(&project)?;
+    let result = tokio::task::spawn_blocking(move || graph_map_core::graph_ir::graph_task_comparison(&state.engine.store.state, &project, &task)).await.map_err(|_| GraphError::unavailable("Task comparison could not be completed."))??;
+    Ok(Json(result))
+}
+
+async fn post_task_capture(State(state): State<AppState>, AxumPath(project): AxumPath<String>, headers: HeaderMap, Json(task): Json<graph_map_core::graph_ir::GraphTask>) -> std::result::Result<Json<Value>, ApiError> {
+    verify_csrf(&headers, &state)?;
+    state.engine.store.project(&project)?;
+    let result = tokio::task::spawn_blocking(move || state.engine.graphs.capture_graph_task(&project, &task)).await.map_err(|_| GraphError::unavailable("Task checkpoint could not be completed."))??;
+    Ok(Json(result))
 }
 
 async fn get_graph_status(
@@ -558,6 +602,34 @@ async fn get_graph_run_event(
     Ok(Json(val))
 }
 
+fn explanation_subject(body: &Value, kind: &str) -> Result<(String, Option<String>), GraphError> {
+    let data = &body["data"];
+    let (from, to) = if kind == "link" {
+        let from = body["from"]
+            .as_str()
+            .or_else(|| data["from"].as_str())
+            .or_else(|| body["subject"].as_str());
+        let to = body["to"]
+            .as_str()
+            .or_else(|| data["to"].as_str())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| GraphError::invalid("Missing link destination."))?;
+        (from, Some(to.to_owned()))
+    } else {
+        let from = body["path"]
+            .as_str()
+            .or_else(|| body["node"].as_str())
+            .or_else(|| data.as_str())
+            .or_else(|| data["path"].as_str())
+            .or_else(|| body["subject"].as_str());
+        (from, None)
+    };
+    let from = from
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| GraphError::invalid("Missing explanation subject."))?;
+    Ok((from.to_owned(), to))
+}
+
 async fn post_graph_explain(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -573,26 +645,7 @@ async fn post_graph_explain(
     let certain = body["context"]["certain"].as_bool().unwrap_or(false);
     let notests = body["context"]["notests"].as_bool().unwrap_or(false);
 
-    let (from, to) = if kind == "link" {
-        let f = body["from"]
-            .as_str()
-            .or_else(|| body["subject"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        let t = body["to"].as_str().unwrap_or("").to_owned();
-        (f, Some(t))
-    } else {
-        let f = body["path"]
-            .as_str()
-            .or_else(|| body["node"].as_str())
-            .or_else(|| body["subject"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        (f, None)
-    };
-    if from.is_empty() {
-        return Err(ApiError(GraphError::invalid("Missing explanation subject.")));
-    }
+    let (from, to) = explanation_subject(&body, &kind)?;
 
     let engine = state.engine.clone();
     let raw = tokio::task::spawn_blocking(move || {
@@ -618,6 +671,20 @@ async fn post_graph_explain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explanation_uses_graph_selection_keys_and_legacy_api_fields() {
+        let selection = json!({
+            "subject": "app → core",
+            "data": {"from": "app", "to": "core"},
+        });
+        let pair = ("app".to_owned(), Some("core".to_owned()));
+        assert_eq!(explanation_subject(&selection, "link").unwrap(), pair);
+        assert_eq!(explanation_subject(&json!({"from": "app", "to": "core"}), "link").unwrap(), pair);
+        assert!(explanation_subject(&json!({"data": {"from": "app"}}), "link").is_err());
+        let node = json!({"subject": "Helper function", "data": "src/helper.py#L1:helper()"});
+        assert_eq!(explanation_subject(&node, "node").unwrap(), ("src/helper.py#L1:helper()".to_owned(), None));
+    }
 
     #[test]
     fn graph_map_query_allowlist_covers_every_handler_param() {

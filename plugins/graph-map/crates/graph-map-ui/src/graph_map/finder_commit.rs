@@ -1452,6 +1452,9 @@ pub(super) fn watch() {
 pub(super) fn fresh(target: &str) -> V {
     json!({"target": target, "scope": "", "focus": "", "certain": false, "notests": false, "fit": false, "whole": false, "auto_lod": true, "lod": null, "min_weight": null, "side_tab": "details", "changes_filter": "all", "member_filter": "all", "side_pinned": false, "filter": "", "follow": "", "out": [], "into": [], "spread": [], "path": [], "shared": false, "side": "", "skip": [], "pick": null, "patterns": false, "pattern": null, "pattern_return": null, "kinds": []})
 }
+pub(super) fn fresh_modal(target: &str) -> V {
+    fresh(target)
+}
 /// How many folders a picture keeps spread out; the oldest gives way.
 pub(super) const SPREAD: usize = 32;
 /// The state with a folder spread out in the picture, or, with `gather`,
@@ -1640,7 +1643,7 @@ pub(super) fn attach_legend_hover(legend_id: &str, canvas_id: &str) {
 /// A map begun anew, with tests left out and pictures fitted where they
 /// were the last time.
 pub(super) fn anew(target: &str) -> V {
-    let mut state = fresh(target);
+    let mut state = fresh_modal(target);
     state["notests"] = json!(dom::storage(NOTESTS).as_deref() == Some("1"));
     state["fit"] = json!(dom::storage(FIT).as_deref() == Some("1"));
     state["patterns"] = json!(dom::storage(PATTERNS).as_deref() == Some("1"));
@@ -1965,7 +1968,7 @@ pub(super) fn state() -> V {
     if state.is_object() {
         normalize_map_state(state)
     } else {
-        fresh("")
+        fresh_modal("")
     }
 }
 /// The link the window shows: its two ends, the name chosen in it, and
@@ -1997,6 +2000,8 @@ pub(super) fn draw_link() {
     );
     crate::graph_explanation::scoped_link_context(view, &st["cycle_base"]["revision"], &scope);
     dom::text("graph-link-title", &link_title(view));
+    dom::attr("graph-link", "data-source", &m::text(&link, "from"));
+    dom::attr("graph-link", "data-target", &m::text(&link, "to"));
     dom::text("graph-link-summary", &link_summary(view));
     dom::text("graph-link-note", &link_note(view));
     html(

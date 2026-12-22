@@ -161,6 +161,15 @@ fn walk_python(
         }
         "decorated_definition" => {
             let mut decos = Vec::new();
+            let decorated_name = node
+                .child_by_field_name("definition")
+                .and_then(|definition| definition.child_by_field_name("name"))
+                .map(|name| ctx.text(name).to_owned());
+            let handler = decorated_name.as_deref().map(|name| {
+                owner_class
+                    .map(|owner| format!("{owner}::{name}"))
+                    .unwrap_or_else(|| name.to_owned())
+            });
             for d in children_by_kind(node, "decorator") {
                 let raw = ctx.text(d);
                 let name = raw
@@ -176,7 +185,7 @@ fn walk_python(
                     &name,
                     raw,
                     &strs,
-                    owner_class,
+                    handler.as_deref().or(owner_class),
                     &[],
                     start_line(d),
                 );

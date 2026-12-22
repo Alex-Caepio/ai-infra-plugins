@@ -345,6 +345,9 @@ fn walk_rust(
                 );
             }
             let mut local_vars = var_types.clone();
+            if let Some(owner) = owner_name {
+                local_vars.insert("self".to_owned(), owner.to_owned());
+            }
             if let Some(params) = node.child_by_field_name("parameters") {
                 extract_rust_params(ctx, params, owner_name, &mut local_vars);
             }
@@ -406,6 +409,23 @@ fn walk_rust(
                     var_types.insert(var_name, ty);
                 }
             }
+        }
+        "macro_definition" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                ctx.push_decl(
+                    "macro",
+                    ctx.text(name),
+                    None,
+                    start_line(node),
+                    end_line(node),
+                    None,
+                    Vec::new(),
+                    format!("macro_rules! {}", ctx.text(name)),
+                    String::new(),
+                    ast_body_fingerprint(node, ctx.source),
+                );
+            }
+            return;
         }
         "macro_invocation" => {
             if let Some(mac) = node.child_by_field_name("macro") {
@@ -568,11 +588,16 @@ fn walk_rust(
                                 owner_name.map(str::to_owned),
                                 line,
                             );
+                            let scope = if scope == "Self" {
+                                owner_name.unwrap_or(scope)
+                            } else {
+                                scope
+                            };
                             let short = short_rust_type(scope);
                             let is_type =
                                 short.chars().next().is_some_and(|c| c.is_ascii_uppercase());
                             ctx.push_ref(AstRef {
-                                target_name: fn_txt.to_owned(),
+                                target_name: format!("{scope}::{mem}"),
                                 member: Some(mem.to_owned()),
                                 context: "call".to_owned(),
                                 access: "call".to_owned(),
