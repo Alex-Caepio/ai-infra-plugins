@@ -20,6 +20,7 @@ import { loadReplayBatches } from './task-replay.js'
 import { queryCodeIndex } from './code-index.mjs'
 import { createRuntimeTraceRegistry } from './runtime-traces.mjs'
 import { createTelemetryLauncher } from './telemetry-launch.mjs'
+import { createCodeReview } from './review-host.mjs'
 
 export const GRAPH_ROUTE = '/ai-infra/graph-map'
 const ASSETS = new Map([
@@ -28,6 +29,8 @@ const ASSETS = new Map([
   ['/app.css', ['app.css', 'text/css; charset=utf-8']],
   ['/embed.css', ['embed.css', 'text/css; charset=utf-8']],
   ['/embed.js', ['embed.js', 'text/javascript; charset=utf-8']],
+  ['/review-mode.js', ['review-mode.js', 'text/javascript; charset=utf-8']],
+  ['/review-mode.css', ['review-mode.css', 'text/css; charset=utf-8']],
   ['/workbench.js', ['workbench.js', 'text/javascript; charset=utf-8']],
   ['/code-view.js', ['code-view.js', 'text/javascript; charset=utf-8']],
   ['/code-links.js', ['code-links.js', 'text/javascript; charset=utf-8']],
@@ -62,7 +65,7 @@ const ASSETS = new Map([
   ['/assets/graph_map_ui_bg.wasm', ['assets/graph_map_ui_bg.wasm', 'application/wasm']],
 ])
 const GRAPH_READ = new Set(['', '/map', '/find', '/changes', '/file-impact', '/pulls', '/commits', '/branches', '/memory-links', '/runs', '/run-event', '/source', '/code', '/dependency-history', '/task', '/tasks', '/task-actions', '/agent-report', '/agent-snapshot', '/live-events', '/runtime-traces', '/runtime-setup'])
-const GRAPH_WRITE = new Set(['', '/memory-links/batch', '/explain', '/analyze', '/task-comparison', '/agent-review', '/agent-prune', '/runtime-traces', '/runtime-setup'])
+const GRAPH_WRITE = new Set(['', '/memory-links/batch', '/explain', '/analyze', '/task-comparison', '/agent-review', '/agent-prune', '/review', '/runtime-traces', '/runtime-setup'])
 const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 const MAX_BODY_BYTES = 1024 * 1024
 
@@ -325,6 +328,18 @@ export function mountGraphView(ctx, { binary, assets }) {
     },
   })
   const telemetryLauncher = createTelemetryLauncher()
+  const codeReview = createCodeReview({ ctx, binary, runtimeTraces, async taskFor(project, sessionId, identity, signal) {
+    if (!validSessionId(identity?.session_id) || !Number.isSafeInteger(identity?.turn_seq) || identity.turn_seq < 0)
+      throw new Error('Invalid task identity.')
+    const origin = await backend.start(project.root)
+    const { csrf } = await projectBootstrap(origin, project, signal)
+    const task = (await projectTasks(origin, project, sessionId, signal)).find(row =>
+      row.session_id === identity.session_id && row.turn_seq === identity.turn_seq)
+    if (!task || !task.ended_at || task.status === 'stopping') throw new Error('Select a completed task in this project.')
+    const data = await loadTaskGraph(origin, project, csrf, task, signal)
+    const report = await reportFor(project, sessionId, task.session_id, task.turn_seq, signal, task)
+    return { task, report, ...data }
+  } })
   const lifetime = new AbortController()
   const analyze = createAnalysisQueue(lifetime.signal)
   const journal = createTrajectoryJournal()
@@ -683,6 +698,17 @@ export function mountGraphView(ctx, { binary, assets }) {
         headers['content-type'] = 'application/json'
         body = await readBody(req)
       }
+      if (req.method === 'POST' && path === `/api/projects/${id}/graph/review`) {
+        const { csrf } = await projectBootstrap(origin, project, signal)
+        if (headers['x-harness-token'] !== csrf) return reply(res, 403, 'Invalid Graph Map token')
+        try {
+          const result = await codeReview.handle(project, sessionId, JSON.parse(body.toString()), signal)
+          if (!signal.aborted) return replyJson(res, 200, result)
+        } catch (error) {
+          if (!signal.aborted) return reply(res, 400, String(error.message).slice(0, 400))
+        }
+        return
+      }
       if (req.method === 'POST' && path === `/api/projects/${id}/graph/agent-prune`) {
         const { csrf } = await projectBootstrap(origin, project, signal)
         if (headers['x-harness-token'] !== csrf) return reply(res, 403, 'Invalid Graph Map token')
@@ -851,14 +877,16 @@ export function mountGraphView(ctx, { binary, assets }) {
     startedTasks.add(key)
     const control = AbortSignal.any([lifetime.signal, signal].filter(Boolean))
     try {
-      await Promise.all([captures.get(key), captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'started' } } }, control)])
+      await Promise.all([captures.get(key), captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'started' } } }, control),
+        Promise.resolve(taskProjects.get(key)).then(project => codeReview.beginTask(project, agent.id, turn, control))])
     } catch (error) { if (!control.aborted) logCheckpoint(error) }
     return decision
   }, { global: true })
   const stopTaskStopping = ctx.on?.('agent/turn-stopping', async ({ agent, turn, signal }) => {
     const control = AbortSignal.any([lifetime.signal, signal].filter(Boolean))
     try {
-      await captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'stopping' } } }, control)
+      await Promise.all([captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'stopping' } } }, control),
+        Promise.resolve(taskProjects.get(taskKey(agent.id, turn))).then(project => codeReview.checkpointTask(project, agent.id, turn, control))])
     } catch (error) { if (!control.aborted) logCheckpoint(error) }
   }, { global: true })
   const stopTaskCapture = ctx.on?.('session/event', (session, event) => {
@@ -899,7 +927,8 @@ export function mountGraphView(ctx, { binary, assets }) {
     const key = taskKey(session.id, event.data.turn)
     const done = captureTask(session.id, event, lifetime.signal).then(async captured => {
       if (!captured || lifetime.signal.aborted) return
-      await reportFor(captured.project, session.id, session.id, captured.task.turn_seq, lifetime.signal, captured.task, await trace)
+      const report = await reportFor(captured.project, session.id, session.id, captured.task.turn_seq, lifetime.signal, captured.task, await trace)
+      await codeReview.finishTask(captured.project, captured.task, report, lifetime.signal)
     }).catch(logCheckpoint).finally(() => {
       taskProjects.delete(key); startedTasks.delete(key); captures.delete(key); finalizing.delete(done)
     })
@@ -965,6 +994,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     liveActivity.clear(); liveSubscribers.clear()
     dispose()
     await telemetryLauncher.dispose()
+    await codeReview.dispose()
     await runtimeTraces.dispose()
     await backend.stop()
   }, 'Graph Map view')

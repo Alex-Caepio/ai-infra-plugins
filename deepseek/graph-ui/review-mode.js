@@ -1,0 +1,731 @@
+import { el, button } from './code-links.js'
+
+const roles = ['logic', 'architecture', 'performance', 'tests', 'contracts', 'simplicity', 'requirements']
+const titleCase = text => text[0].toUpperCase() + text.slice(1)
+const pathLabel = path => path.split('/').at(-1)
+const badge = (text, kind = '') => { const node = el('span', 'review-badge', text); node.dataset.kind = kind; return node }
+const field = (label, value = '', type = 'text') => {
+  const node = el('input'); node.type = type; node.value = value; node.placeholder = label; node.setAttribute('aria-label', label); return node
+}
+const select = (label, options, value) => {
+  const node = el('select'); node.setAttribute('aria-label', label)
+  for (const [id, name] of options) node.append(new Option(name, id))
+  if (value !== undefined) node.value = value
+  return node
+}
+const svg = tag => document.createElementNS('http://www.w3.org/2000/svg', tag)
+function action(label, run, cls = 'button compact') {
+  return button(label, event => { event?.stopPropagation?.(); const pane = event.currentTarget?.closest('.graph-review-mode'); Promise.resolve().then(run).catch(error => {
+    const status = pane?.querySelector('.review-status')
+    if (status) { status.textContent = error.message; status.dataset.error = 'true' }
+  }) }, cls)
+}
+function download(data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
+  const link = el('a'); link.href = url; link.download = 'graph-map-review.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+function ratio(value) { return !value || !value.total ? 'Unknown' : (100 * value.covered / value.total).toFixed(1) + '%' }
+function exact(value) { return value == null || !Number.isFinite(value) ? '—' : Number(value).toFixed(1) }
+
+function inlineDiff(file, mode, side, focus, onLine) {
+  const view = el('div', 'review-code')
+  const rows = file.diff?.rows
+  if (!rows) {
+    if (file.fragments?.length) {
+      for (const fragment of file.fragments) {
+        const card = el('div', 'review-fragment')
+        card.append(el('strong', '', 'Replay batch ' + fragment.batch + ' · ' + fragment.edge.relation))
+        for (const phase of ['before', 'after']) {
+          if (side !== 'changes' && side !== phase) continue
+          for (const role of ['source', 'target']) {
+            const excerpt = fragment[phase]?.[role]
+            if (excerpt?.path !== file.path) continue
+            card.append(el('small', '', titleCase(phase) + ' · ' + role + (excerpt.truncated ? ' · excerpt' : '')))
+            for (const [index, code] of excerpt.lines.entries()) {
+              const line = excerpt.firstLine + index
+              const node = el('div', 'review-line')
+              node.append(el('span', 'review-lineno', line), el('code', '', code))
+              card.append(node)
+            }
+          }
+        }
+        view.append(card)
+      }
+    } else view.append(el('p', 'review-muted', 'Source diff unavailable for this snapshot.'))
+    return view
+  }
+  const visible = new Set()
+  const changed = rows.flatMap((row, i) => row.kind !== 'context' || focus && (row.oldLine === focus.line || row.newLine === focus.line) ? [i] : [])
+  if (mode === 'full' || changed.length === 0 || side !== 'changes') rows.forEach((_, i) => visible.add(i))
+  else for (const i of changed) for (let n = Math.max(0, i - 3); n < Math.min(rows.length, i + 4); n++) visible.add(n)
+  const findings = file.findings ?? [], hit = new Map((file.coverage?.lines ?? []).map(item => [item.line, item.covered]))
+  const maxRows = 3500
+  let rendered = 0, hidden = 0
+  function codeLine(row, phase) {
+    const number = row[phase === 'before' ? 'oldLine' : 'newLine']
+    const text = phase === 'before' ? row.oldText ?? row.text : row.text
+    const node = el('div', 'review-line')
+    node.dataset.change = row.kind
+    if (number != null) {
+      node.dataset[phase === 'before' ? 'oldLine' : 'newLine'] = number
+      if (phase === 'after' && hit.has(number)) node.dataset.covered = hit.get(number) ? 'true' : 'false'
+    }
+    const label = el('span', 'review-lineno', number ?? '')
+    node.append(label, el('code', '', number == null ? '' : text))
+    if (number != null) {
+      const flags = findings.filter(f => f.line === number && f.side === phase && f.state === 'open')
+      if (flags.length) node.append(badge(String(flags.length), 'finding'))
+      if (focus?.line === number && focus.side === phase) node.dataset.focus = 'true'
+      node.addEventListener('click', event => { event.stopPropagation(); onLine({ line: number, side: phase }) })
+    }
+    return node
+  }
+  for (const [index, row] of rows.entries()) {
+    if (!visible.has(index)) { hidden++; continue }
+    if (++rendered > maxRows) break
+    if (hidden) { view.append(el('div', 'review-gap', hidden + ' unchanged lines')); hidden = 0 }
+    if (side !== 'changes') {
+      if (row[side === 'before' ? 'oldLine' : 'newLine'] !== null) view.append(codeLine(row, side))
+    } else if (mode === 'split') {
+      const twin = el('div', 'review-line-pair'); twin.append(codeLine(row, 'before'), codeLine(row, 'after')); view.append(twin)
+    } else {
+      const phase = row.kind === 'removed' ? 'before' : 'after'
+      const node = codeLine(row, phase)
+      const other = el('span', 'review-lineno', row[phase === 'before' ? 'newLine' : 'oldLine'] ?? '')
+      if (row.kind === 'context') {
+        node.dataset.oldLine = row.oldLine
+        node.dataset.newLine = row.newLine
+      }
+      node.prepend(other); view.append(node)
+    }
+  }
+  if (rendered > maxRows) view.append(el('p', 'review-muted', 'This file exceeds the inline display limit. Export the selected review data or inspect the original file.'))
+  if (file.diff.coarse) view.prepend(el('p', 'review-muted', 'Large rewrite · line alignment is approximate.'))
+  if (file.diff.newlineChanged) view.append(el('small', '', 'End-of-file newline changed.'))
+  return view
+}
+
+export function mountReviewMode({ container, get, request, projectId, sessionId, openHistory, openRequest, locateNative }) {
+  const pane = el('section', 'graph-review-mode')
+  pane.hidden = true
+  pane.setAttribute('aria-label', 'Code Review')
+  const head = el('header', 'review-head')
+  const title = el('h3', '', 'Code Review')
+  const source = select('Review source', [['git', 'Git comparison'], ['task', 'Completed task'], ['pr', 'GitHub PR']], 'git')
+  const base = field('Base revision', 'HEAD'), target = field('Compare revision', 'work')
+  const taskSelect = select('Task', [['', 'Choose completed task…']])
+  const step = field('Replay step (optional)', '', 'number'); step.min = '1'
+  const pull = field('Pull request number', '', 'number'); pull.min = '1'
+  const compare = action('Compare', () => load())
+  const closeButton = action('Close review', close)
+  const autoButton = action('Task capture settings', () => {
+    if (!review) return
+    activeTab = 'history'
+    if (currentDetail) renderDetail()
+    else { detail.replaceChildren(); renderHistory(detail) }
+  })
+  head.append(title, source, base, target, taskSelect, step, pull, compare, autoButton, closeButton)
+  const status = el('div', 'review-status'); status.setAttribute('role', 'status')
+  const totals = el('div', 'review-metrics')
+  const layout = el('div', 'review-layout')
+  const sidebar = el('aside', 'review-sidebar')
+  const search = field('Filter changed files', '', 'search')
+  const filter = select('Review filter', [['all', 'All changes'], ['pending', 'Unreviewed'], ['findings', 'With findings'], ['reviewed', 'Reviewed']])
+  const fileList = el('div', 'review-file-list')
+  sidebar.append(search, filter, fileList)
+  const middle = el('div', 'review-middle')
+  const tools = el('div', 'review-tools')
+  const side = select('Graph snapshot', [['changes', 'Changes'], ['before', 'Before'], ['after', 'After']])
+  const diffMode = select('Inline diff layout', [['unified', 'Unified'], ['split', 'Side-by-side'], ['full', 'Full source']])
+  const whitespace = el('input'); whitespace.type = 'checkbox'
+  const whitespaceLabel = el('label', 'review-check'); whitespaceLabel.append(whitespace, ' Ignore whitespace')
+  const depth = select('Impact depth', [['1', '1 hop'], ['2', '2 hops'], ['4', '4 hops'], ['20', '20 hops']], '2')
+  const zoom = field('Review graph zoom', '100', 'range'); zoom.min = '45'; zoom.max = '175'; zoom.step = '5'
+  const prev = action('← Previous', () => navigate(-1)), next = action('Next →', () => navigate(1))
+  const position = el('span', 'review-muted')
+  const fit = action('Fit', fitGraph)
+  const wholeFile = action('Whole file impact', () => { selectedMethod=undefined; void loadImpact() })
+  wholeFile.hidden=true
+  const previousPage = action('← Dependencies', () => { offset = Math.max(0, offset - 60); void loadImpact() })
+  const nextPage = action('More dependencies →', () => { offset += 60; void loadImpact() })
+  tools.append(prev, position, next, side, diffMode, whitespaceLabel, depth, zoom, fit, wholeFile, previousPage, nextPage)
+  const impactLabel = el('div', 'review-impact-label')
+  const viewport = el('div', 'review-viewport'), scene = el('div', 'review-scene')
+  const linksLayer = svg('svg'); linksLayer.classList.add('review-wires')
+  const columns = el('div', 'review-columns')
+  scene.append(linksLayer, columns); viewport.append(scene)
+  middle.append(tools, impactLabel, viewport)
+  const detail = el('aside', 'review-detail')
+  layout.append(sidebar, middle, detail)
+  pane.append(head, status, totals, layout)
+  container.append(pane)
+  let controller, operation, diagramController, review, selected, currentDetail, impact, offset = 0, selectedLine, selectedMethod
+  let tasks = [], focusFile, graphFrame, fitPending = false, cards = new Map(), expanded = new Map(), activeTab = 'findings'
+  let observed, generation = 0, itemLimit = 200
+  const inert = new Map()
+  const isActive = () => !pane.hidden && !!controller && !controller.signal.aborted
+  function message(text, error = false) { status.textContent = text; status.dataset.error = String(error) }
+  function ask(prompt) { parent.postMessage({ kind: 'ai-infra-graph-ask', sessionId, projectId, prompt }, location.origin) }
+  const post = (body, signal = controller?.signal) => request('review', body, signal)
+  const call = (action, fields = {}, signal) => post({ action, id: review.id, ...fields }, signal)
+  const selectedFile = () => review?.files.find(file => file.path === selected)
+  function reportError(error) { if (isActive() && error?.name !== 'AbortError') message(error.message, true) }
+  function run(fn) { return (...args) => Promise.resolve().then(() => fn(...args)).catch(reportError) }
+  function switchSource() {
+    const git = source.value === 'git'
+    base.hidden = target.hidden = !git
+    taskSelect.hidden = step.hidden = source.value !== 'task'
+    pull.hidden = source.value !== 'pr'
+    if (source.value === 'task' && isActive()) void loadTasks().catch(reportError)
+  }
+  async function loadTasks() {
+    tasks = (await get('tasks', {}, controller.signal)).filter(task => task.ended_at && task.status !== 'stopping')
+    const previous = taskSelect.value
+    taskSelect.replaceChildren(new Option('Choose completed task…', ''))
+    for (const [index, task] of tasks.entries()) taskSelect.append(new Option('#' + task.turn_number + ' · ' + (task.prompt || task.started_at).slice(0, 100), String(index)))
+    if (tasks[Number(previous)] && previous !== '') taskSelect.value = previous
+    else if (tasks.length) taskSelect.value = '0'
+  }
+  source.addEventListener('change', switchSource)
+  function open(filter = {}) {
+    if (!pane.hidden) return
+    controller = new AbortController()
+    for (const child of container.children) if (child !== pane) { inert.set(child, child.inert); child.inert = true }
+    pane.hidden = false
+    container.dataset.reviewMode = 'true'
+    message('Choose a base and comparison. Working tree is captured as it is when Compare is pressed.')
+    if (filter.path) focusFile = filter.path
+    switchSource()
+    void load()
+  }
+  function close() {
+    if (pane.hidden) return
+    controller?.abort(); operation?.abort(); diagramController?.abort()
+    observed?.disconnect(); cancelAnimationFrame(graphFrame)
+    pane.hidden = true
+    delete container.dataset.reviewMode
+    for (const [child, value] of inert) child.inert = value
+    inert.clear(); expanded.clear(); cards.clear(); columns.replaceChildren(); linksLayer.replaceChildren()
+    container.dispatchEvent(new CustomEvent('review-mode-closed'))
+  }
+
+  async function load() {
+    operation?.abort(); diagramController?.abort()
+    operation = new AbortController()
+    const signal = AbortSignal.any([controller.signal, operation.signal])
+    const version = ++generation
+    compare.disabled = true
+    message('Capturing selected revisions and building static dependency snapshots…')
+    try {
+      let fields = { base: base.value.trim(), head: target.value.trim() || 'work' }
+      if (source.value === 'task') {
+        if (!tasks[Number(taskSelect.value)] || taskSelect.value === '') throw new Error('Choose a completed task.')
+        const task = tasks[Number(taskSelect.value)]
+        fields = { task: { session_id: task.session_id, turn_seq: task.turn_seq } }
+        if (step.value) fields.step = Number(step.value)
+      } else if (source.value === 'pr') fields = { pull: Number(pull.value) }
+      const result = await post({ action: 'open', ...fields }, signal)
+      if (signal.aborted || version !== generation) return
+      review = result; expanded.clear(); selectedLine = undefined; selectedMethod=undefined; offset = 0; fitPending=true
+      selected = review.files.some(file => file.path === (focusFile ?? selected)) ? focusFile ?? selected : review.files[0]?.path
+      focusFile = undefined
+      setStatus()
+      renderSummary(); renderList()
+      if (selected) await selectFile(selected, true)
+      else { currentDetail=undefined; impact=undefined; columns.replaceChildren(); linksLayer.replaceChildren(); detail.replaceChildren(); impactLabel.textContent = 'No changed files in this comparison.'; renderHistory(detail) }
+    } catch (error) { if (!signal.aborted) reportError(error) }
+    finally { if (version === generation) compare.disabled = false }
+  }
+  function setStatus() {
+    const revision = review.task ? 'Task #' + review.task.turn_number + (review.step ? ' · Replay step ' + review.step : '') :
+      review.base.slice(0, 12) + ' → ' + (review.head === 'work' ? 'Working tree (captured)' : review.head.slice(0, 12))
+    message(revision + ' · ' + (review.complete ? 'Static graph snapshot' : 'Partial graph / omitted source') + (review.omitted ? ' · ' + review.omitted + ' files unavailable' : '') +
+      (review.pr ? ' · PR #' + review.pr.number : ''))
+  }
+  function visibleFiles() {
+    const q = search.value.toLowerCase()
+    return (review?.files ?? []).filter(file => (!q || file.path.toLowerCase().includes(q)) &&
+      (filter.value === 'all' || filter.value === 'pending' && file.decision !== 'reviewed' || filter.value === 'findings' && file.findings || filter.value === 'reviewed' && file.decision === 'reviewed'))
+  }
+  function renderSummary() {
+    const m = review.metrics
+    totals.replaceChildren()
+    for (const [label, value, style] of [
+      ['Files reviewed', m.reviewed + ' / ' + m.files, ''], ['Changed symbols', m.symbols, ''],
+      ['Added lines', '+' + m.additions, 'added'], ['Removed lines', '−' + m.deletions, 'removed'],
+      ['New links', m.newDependencies, 'added'], ['Open findings', m.findings, 'finding'],
+      ['New cycles', review.cycles.status === 'pass' ? 'None' : review.cycles.status === 'fail' ? 'Detected' : 'Unknown', review.cycles.status === 'fail' ? 'finding' : ''],
+    ]) {
+      const block = el('div', 'review-metric'); block.append(badge(String(value), style), el('small', '', label)); totals.append(block)
+    }
+    if (m.unknownDiffs) totals.append(el('small', 'review-muted', m.unknownDiffs + ' files without full diffs'))
+    totals.append(action('Export review', () => download(review)))
+  }
+  function renderList() {
+    fileList.replaceChildren()
+    const files = visibleFiles()
+    for (const file of files.slice(0, itemLimit)) {
+      const item = action('', () => selectFile(file.path), 'review-file')
+      item.dataset.status = file.status
+      item.setAttribute('aria-pressed', String(file.path === selected))
+      item.title = file.path
+      item.append(el('strong', '', file.path), el('small', '', (file.decision === 'reviewed' ? '✓ Reviewed' : file.decision) +
+        ' · ' + file.incoming + ' direct callers' + (file.findings ? ' · ' + file.findings + ' findings' : '')))
+      fileList.append(item)
+    }
+    if (files.length > itemLimit) fileList.append(action('Show more files', () => { itemLimit += 200; renderList() }))
+    position.textContent = review ? (review.files.findIndex(file => file.path === selected) + 1) + ' / ' + review.files.length : '—'
+    if (selected) fileList.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest' })
+  }
+  search.addEventListener('input', () => { itemLimit = 200; renderList() }); filter.addEventListener('change', renderList)
+  function navigate(delta) {
+    if (!review?.files.length) return
+    const index = review.files.findIndex(file => file.path === selected)
+    void selectFile(review.files[(index + delta + review.files.length) % review.files.length].path)
+  }
+  async function selectFile(path, keep = false) {
+    if (!isActive() || !review) return
+    if (!keep) { selected = path; selectedLine = undefined; selectedMethod=undefined; offset = 0 }
+    renderList()
+    diagramController?.abort()
+    diagramController = new AbortController()
+    const signal = AbortSignal.any([controller.signal, diagramController.signal])
+    try {
+      const [file, graph] = await Promise.all([
+        call('file', { path, whitespace: whitespace.checked }, signal),
+        call('impact', { path, side: side.value, depth: Number(depth.value), offset, symbol:selectedMethod }, signal),
+      ])
+      if (signal.aborted || selected !== path) return
+      currentDetail = file; impact = graph; expanded.set(path, file)
+      renderGraph(); renderDetail()
+      if (fitPending) { fitPending=false; fitGraph() }
+      const element = cards.get(path)
+      if (element && !keep) element.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' })
+    } catch (error) { if (!signal.aborted) reportError(error) }
+  }
+  async function loadImpact() { if (selected) await selectFile(selected, true) }
+  for (const control of [side, depth]) control.addEventListener('change', () => { offset = 0; void loadImpact() })
+  whitespace.addEventListener('change', () => { expanded.clear(); void loadImpact() })
+  diffMode.addEventListener('change', () => { if (impact) renderGraph() })
+  zoom.addEventListener('input', () => { columns.style.zoom = Number(zoom.value) / 100; scheduleWires() })
+  function renderGraph() {
+    if (!impact) return
+    observed?.disconnect(); columns.replaceChildren(); cards = new Map()
+    columns.style.zoom = Number(zoom.value) / 100
+    wholeFile.hidden=!impact.method
+    impactLabel.textContent = (impact.method ? impact.method + ' · resolved method paths · ' : '') + impact.callers + ' callers · ' + impact.dependencies + ' dependencies · ' + impact.testCount +
+      ' related test files · ' + impact.total + ' within selected depth · ' + impact.reachable + ' reachable'
+    previousPage.disabled = !impact.offset
+    nextPage.disabled = impact.offset + impact.limit >= impact.total
+    const groups = new Map()
+    for (const node of impact.nodes) {
+      const order = node.direction === 'selected' ? 0 : node.direction === 'caller' || node.direction === 'both' ? -node.distance : node.distance
+      if (!groups.has(order)) groups.set(order, [])
+      groups.get(order).push(node)
+    }
+    for (const [distance, nodes] of [...groups].sort(([a], [b]) => a - b)) {
+      const column = el('div', 'review-column')
+      column.append(el('div', 'review-column-label', distance === 0 ? 'Selected change' : distance < 0 ? 'Callers · ' + -distance + ' hop' : 'Dependencies · ' + distance + ' hop'))
+      for (const node of nodes) {
+        const card = el('article', 'review-node'); card.dataset.status = node.status
+        card.dataset.path = node.path
+        card.dataset.selected = String(node.path === selected)
+        if (review.cycles.evidence.some(edge => edge.path === node.path || edge.target === node.path)) card.dataset.risk = 'cycle'
+        const top = el('div', 'review-node-head')
+        const name = action(pathLabel(node.path), () => selectFile(node.path), 'review-node-name')
+        name.title = node.path
+        const expand = action(expanded.has(node.path) ? '−' : '+', run(async () => {
+          if (expanded.has(node.path)) { expanded.delete(node.path); renderGraph(); return }
+          const data = await call('file', { path: node.path, whitespace: whitespace.checked })
+          if (!isActive()) return
+          expanded.set(node.path, data); renderGraph()
+        }))
+        top.append(name, badge(node.status, node.status), expand)
+        const sub = el('small', 'review-node-path', node.path + (node.test ? ' · test' : ''))
+        card.append(top, sub)
+        if (node.findings) card.append(badge(node.findings + ' findings', 'finding'))
+        if (node.path !== selected) card.append(action('Show impact path', () => { activeTab = 'impact'; renderDetail(node) }, 'review-link'))
+        const data = expanded.get(node.path)
+        if (data) {
+          if (data.symbols?.length) {
+            const symbols = el('div', 'review-symbols')
+            for (const symbol of data.symbols.slice(0, 100)) symbols.append(action(symbol.name, () => {
+              const loc = side.value === 'before' ? symbol.before : symbol.after ?? symbol.before
+              if (!loc) return
+              void (async () => {
+                if (node.path !== selected) await selectFile(node.path)
+                if (node.path === selected) {
+                  selectedMethod=loc.id; offset=0
+                  await loadImpact()
+                  await focusLine(node.path,{line:loc.line,side:symbol.after&&side.value!=='before'?'after':'before'})
+                }
+              })().catch(reportError)
+            }, 'review-symbol ' + symbol.status))
+            card.append(symbols)
+          }
+          card.append(inlineDiff(data, diffMode.value, side.value, node.path === selected ? selectedLine : null,
+            line => focusLine(node.path, line)))
+        }
+        column.append(card); cards.set(node.path, card)
+      }
+      columns.append(column)
+    }
+    observed = new ResizeObserver(scheduleWires); observed.observe(columns); observed.observe(viewport)
+    for (const card of cards.values()) {
+      observed.observe(card)
+      card.querySelector('.review-code')?.addEventListener('scroll', scheduleWires, { passive: true })
+    }
+    scheduleWires()
+  }
+  async function focusLine(path, line) {
+    if (selected !== path) {
+      await selectFile(path)
+      if (selected !== path) return
+    }
+    selectedLine = line
+    activeTab = 'findings'
+    renderDetail()
+    for (const row of cards.get(path)?.querySelectorAll('[data-focus]') ?? []) delete row.dataset.focus
+    const row = cards.get(path)?.querySelector('[data-' + (line.side === 'before' ? 'old' : 'new') + '-line="' + line.line + '"]')
+    if (row) { row.dataset.focus = 'true'; row.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }
+    scheduleWires()
+  }
+  function fitGraph() {
+    if (!impact || !columns.childElementCount) return
+    const scale = Number(zoom.value) / 100
+    const natural = columns.getBoundingClientRect().width / scale
+    if (natural > 0) {
+      const percent = Math.max(45, Math.min(100, Math.floor(100 * viewport.clientWidth / natural)))
+      zoom.value = String(percent)
+      columns.style.zoom = percent / 100
+      scheduleWires()
+      viewport.scrollLeft = 0
+    }
+  }
+  function scheduleWires() { if (!graphFrame && isActive()) graphFrame = requestAnimationFrame(drawWires) }
+  function drawWires() {
+    graphFrame = undefined
+    if (!impact || !isActive()) return
+    const bounds = scene.getBoundingClientRect()
+    linksLayer.setAttribute('width', scene.scrollWidth); linksLayer.setAttribute('height', scene.scrollHeight)
+    linksLayer.replaceChildren()
+    const defs = svg('defs')
+    for (const change of ['unchanged', 'added', 'removed', 'modified']) {
+      const marker = svg('marker'); marker.id = 'review-arrow-' + change
+      for (const [k,v] of Object.entries({ viewBox:'0 0 10 10', refX:'9', refY:'5', markerWidth:'6', markerHeight:'6', orient:'auto' })) marker.setAttribute(k,v)
+      const shape = svg('path'); shape.setAttribute('d','M0 0L10 5L0 10Z'); shape.dataset.change = change; marker.append(shape); defs.append(marker)
+    }
+    linksLayer.append(defs)
+    const phase = side.value === 'before' ? 'before' : 'after'
+    const old = Map.groupBy(impact.sites.before, site => JSON.stringify([site.source, site.target]))
+    const current = Map.groupBy(impact.sites.after, site => JSON.stringify([site.source, site.target]))
+    function point(card, line, phase, right) {
+      const box = card.getBoundingClientRect()
+      const code = card.querySelector('.review-code')
+      const row = line ? card.querySelector('[data-' + (phase === 'before' ? 'old' : 'new') + '-line="' + line + '"]') : null
+      let y = box.top + 23
+      if (row && code) {
+        const r = row.getBoundingClientRect(), c = code.getBoundingClientRect()
+        y = Math.max(c.top + 4, Math.min(c.bottom - 4, r.top + r.height / 2))
+      }
+      return { x: (right ? box.right : box.left) - bounds.left, y: y - bounds.top }
+    }
+    for (const edge of impact.links) {
+      const from = cards.get(edge.source), to = cards.get(edge.target)
+      if (!from || !to || from === to) continue
+      const edgedPhase = side.value === 'changes' && edge.change === 'removed' ? 'before' : phase
+      const sites = (edgedPhase === 'before' ? old : current).get(edge.id) ?? []
+      const removedSites = side.value === 'changes' && edgedPhase === 'after' ? (old.get(edge.id) ?? []).filter(site => site.change === 'removed') : []
+      const expandedBoth = from.querySelector('.review-code') && to.querySelector('.review-code')
+      const references = expandedBoth && (sites.length || removedSites.length) ?
+        [...sites.map(site=>({site,phase:edgedPhase})), ...removedSites.map(site=>({site,phase:'before'}))] :
+        [{site:sites[0] ?? removedSites[0] ?? {},phase:edgedPhase}]
+      for (const {site,phase:referencePhase} of references) {
+        const right = from.getBoundingClientRect().left < to.getBoundingClientRect().left
+        const start = point(from, site.line, referencePhase, right), end = point(to, site.targetLine, referencePhase, !right)
+        const bend = Math.max(35, Math.abs(end.x - start.x) / 2) * (right ? 1 : -1)
+        const color = expandedBoth && side.value === 'changes' ? site.change ?? edge.change : edge.change
+        const wire = svg('path'); wire.dataset.change = color
+        wire.setAttribute('d', 'M' + start.x + ' ' + start.y + ' C' + (start.x + bend) + ' ' + start.y + ' ' + (end.x - bend) + ' ' + end.y + ' ' + end.x + ' ' + end.y)
+        wire.setAttribute('marker-end', 'url(#review-arrow-' + color + ')')
+        const caption = svg('title'); caption.textContent = edge.source + ' → ' + edge.target + ' · ' + Object.keys(edge[edgedPhase]).join(', ') +
+          (site.line ? ' · line ' + site.line : '') + (site.targetLine ? ' → ' + site.targetLine : '')
+        wire.append(caption)
+        wire.addEventListener('click', event => {
+          event.stopPropagation(); activeTab = 'impact'; renderDetail({ path: edge.source, route: [edge.source, edge.target], site })
+        })
+        linksLayer.append(wire)
+      }
+    }
+  }
+  async function updateSummary(result) { review = result ?? await call('summary'); renderSummary(); renderList() }
+  async function mark(decision) {
+    await updateSummary(await call('mark', { path: selected, decision }))
+    await loadImpact()
+    if (decision === 'reviewed') navigate(1)
+  }
+  async function saveFinding(input) {
+    await call('note', { path: selected, ...input })
+    await updateSummary(); await loadImpact()
+  }
+  function renderDetail(related) {
+    if (!review || !currentDetail) return
+    detail.replaceChildren()
+    const selectedRecord = selectedFile(), file = currentDetail
+    detail.append(el('h4', '', file.path))
+    const actions = el('div', 'review-actions')
+    if (selectedRecord) {
+      actions.append(action('Reviewed', run(() => mark('reviewed'))), action('Needs changes', run(() => mark('needs-changes'))), action('Skip', run(() => mark('skipped'))))
+    }
+    actions.append(action('Locate in Graph', () => locateNative(file.path)), action('Ask in Chat', () => ask('Review the change in ' + file.path + ' in Graph Map review ' + review.id.slice(0, 12) + '. Check its callers and relevant tests.')))
+    detail.append(actions)
+    const tabs = el('nav', 'review-tabs')
+    for (const tab of ['findings', 'impact', 'coverage', 'requirements', 'runtime', 'history']) {
+      const item = action(titleCase(tab), () => { activeTab = tab; renderDetail() })
+      item.setAttribute('aria-pressed', String(activeTab === tab)); tabs.append(item)
+    }
+    detail.append(tabs)
+    const content = el('div', 'review-detail-content'); detail.append(content)
+    if (activeTab === 'findings') renderFindings(content, file, selectedRecord)
+    if (activeTab === 'impact') renderImpact(content, related)
+    if (activeTab === 'coverage') renderCoverage(content, file)
+    if (activeTab === 'requirements') renderRequirements(content)
+    if (activeTab === 'runtime') renderRuntime(content)
+    if (activeTab === 'history') renderHistory(content)
+  }
+  function contextLabel(context) {
+    if (!context) return 'Dependency analysis'
+    return context.suppliedMethods + '/' + context.methods + ' method revisions with full source · ' +
+      context.files + ' files · ' + context.edges + ' reference sites · depth ' + context.maxDistance +
+      (context.missing ? ' · ' + context.missing + ' unavailable source nodes' : '') +
+      (context.unresolved ? ' · ' + context.unresolved + ' file-level references' : '') +
+      (context.boundaryFallbacks ? ' · ' + context.boundaryFallbacks + ' whole-file source fallbacks' : '') +
+      (context.graphComplete ? '' : ' · partial graph')
+  }
+  function renderFindings(content, file, selectedRecord) {
+    if (!selectedRecord) { content.append(el('p', 'review-muted', 'Select a changed file to review its diff.')); return }
+    const tools = el('div', 'review-actions')
+    const role = select('Reviewer', [['all', 'All 7 reviewers'], ...roles.map(role => [role, titleCase(role)])])
+    const askRequirements = field('Task requirements (optional)', review.task?.prompt ?? '')
+    const evaluate = action('Run AI review', run(async () => {
+      evaluate.disabled = true
+      message('Collecting complete source and dependency chains, then running independent Harness reviews for ' + file.path + '…')
+      try {
+        const result = await call('reviewers', { path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value })
+        await updateSummary(); await loadImpact()
+        message(contextLabel(result.context) + ' · ' + result.outcomes.map(item => item.role + ' · ' + (item.error ?? item.count + ' findings / ' + item.requests + ' requests' + (item.partial ? ' (partial evidence)' : ''))).join(' | '))
+      } finally { evaluate.disabled = false }
+    }))
+    evaluate.disabled = !file.diffAvailable
+    tools.append(role, askRequirements, evaluate); content.append(tools)
+    content.append(el('small','review-muted','Reviewers receive full source along the captured caller and dependency chains. Large contexts use multiple analysis requests.'))
+    for (const run of file.contextRuns ?? []) {
+      const row = el('div','review-context-run')
+      row.append(badge(run.error ? 'error' : run.partial ? 'partial' : 'complete', run.error || run.partial ? 'finding' : 'added'))
+      row.append(el('strong','',titleCase(run.role)),el('small','review-muted',contextLabel(run.context)))
+      if (run.error) row.append(el('small','review-muted',run.error))
+      else row.append(el('small','review-muted',run.requests + ' model requests · ' + run.sourceBatches + ' source batches · ' + run.synthesisPasses + ' synthesis passes'))
+      content.append(row)
+    }
+    if (file.legacyChecks?.length) content.append(el('small','review-muted','Earlier local-context checks · ' + file.legacyChecks.join(', ')))
+    if (file.previousFindings?.length) {
+      content.append(el('strong', '', 'Findings from the previous file version'))
+      for (const prior of file.previousFindings) {
+        const card = el('article','review-finding')
+        card.append(badge(prior.state), el('strong','',prior.title), el('p','',prior.explanation))
+        card.append(action('Re-review on current code', run(async () => {
+          message('Rechecking ' + prior.title + ' against the current file snapshot…')
+          const result = await call('reviewers', { path:file.path, roles:roles.includes(prior.role) ? [prior.role] : ['logic'], requirements:'Re-check the previous finding and report it only if still evidenced by the current diff: ' + prior.title + '\n' + prior.explanation })
+          await updateSummary(); await loadImpact()
+          message(contextLabel(result.context) + ' · ' + result.outcomes.map(item=>item.error ?? item.count + ' current findings').join(' · '))
+        })))
+        content.append(card)
+      }
+    }
+    if (file.checks.length) content.append(el('small', 'review-muted', 'Completed reviewers · ' + file.checks.join(', ')))
+    if (file.findings.length) for (const finding of file.findings) {
+      const card = el('article', 'review-finding')
+      card.dataset.state = finding.state
+      card.append(badge(finding.severity, 'finding'), badge(finding.confidence), el('strong', '', finding.title), el('p', '', finding.explanation))
+      if (finding.fix) card.append(el('p', '', 'Suggested fix · ' + finding.fix))
+      if (finding.verification) card.append(el('p', '', 'Verify · ' + finding.verification))
+      if (finding.related?.length) {
+        const references = el('div','review-related-evidence')
+        references.append(el('strong','','Dependency evidence'))
+        for (const ref of finding.related) references.append(action(ref.side + ' · ' + ref.path + ':' + ref.line + ' · ' + ref.symbol,
+          async () => { side.value=ref.side; await selectFile(ref.path); await focusLine(ref.path,{side:ref.side,line:ref.line}) },'review-link'))
+        card.append(references)
+      }
+      const controls = el('div', 'review-actions')
+      controls.append(action(finding.side + ':' + finding.line, () => focusLine(file.path, finding), 'review-link'),
+        action('Fix with agent', () => ask('Address the reviewed finding in ' + file.path + ':' + finding.line + '. Verify the concern against current code before editing, make the smallest suitable fix and run relevant tests.\n' + finding.title + '\n' + finding.explanation)),
+        action(finding.state === 'resolved' ? 'Reopen' : 'Resolve', run(async () => {
+          await call('finding', { path: file.path, finding: finding.id, state: finding.state === 'resolved' ? 'open' : 'resolved' })
+          await updateSummary(); await loadImpact()
+        })),
+        action(finding.state === 'dismissed' ? 'Reopen' : 'Dismiss', run(async () => {
+          await call('finding', { path: file.path, finding: finding.id, state: finding.state === 'dismissed' ? 'open' : 'dismissed' })
+          await updateSummary(); await loadImpact()
+        })))
+      card.append(controls); content.append(card)
+    } else content.append(el('p', 'review-muted', 'No recorded findings for this file version.'))
+    if (selectedLine && file.diffAvailable) {
+      const form = el('div', 'review-form')
+      const origin = el('div','review-muted')
+      const line = selectedLine, path = file.path
+      void call('origin',{path,...line}).then(data=>{
+        if (!origin.isConnected || selectedLine!==line) return
+        origin.replaceChildren(el('p','',data.context ?? ''))
+        if(data.commit) origin.append(el('p','',data.commit.slice(0,12)+' · '+(data.author||'')+' · '+(data.summary||'')))
+        for (const actionRecord of data.provenance ?? []) if(actionRecord.callId) origin.append(action('Trajectory · step '+actionRecord.seq,()=>parent.postMessage({kind:'ai-infra-graph-trajectory',sessionId,actionSessionId:actionRecord.sessionId,callId:actionRecord.callId},location.origin),'review-link'))
+      }).catch(()=>{})
+      const title = field('Finding title')
+      const description = el('textarea'); description.placeholder = 'Evidence and expected behavior'
+      const level = select('Severity', ['critical','high','medium','low','suggestion'].map(s => [s,titleCase(s)]), 'medium')
+      form.append(origin,el('strong', '', 'New finding · ' + selectedLine.side + ':' + selectedLine.line), title, description, level,
+        action('Save finding', run(() => saveFinding({ ...selectedLine, severity:level.value, title:title.value, explanation:description.value }))))
+      content.append(form)
+    }
+  }
+  function renderImpact(content, related) {
+    if (!impact) return
+    content.append(el('p', '', impact.direct + ' direct · ' + impact.reachable + ' reachable files. Static dependencies indicate possible downstream effects.'))
+    if (related?.route) {
+      const route = el('div', 'review-route')
+      for (const path of related.route) route.append(action(path, () => selectFile(path), 'review-link'))
+      content.append(route)
+      if (related.site) content.append(el('p', 'review-muted', related.site.relation + (related.site.line ? ' · line ' + related.site.line : '')))
+    }
+    if (review.cycles.status === 'fail') {
+      content.append(el('h4', '', 'New circular dependencies'))
+      for (const edge of review.cycles.evidence) content.append(action(edge.path + ' → ' + edge.target, () => selectFile(edge.path), 'review-link'))
+    }
+    content.append(el('h4', '', 'Related tests'))
+    for (const test of impact.tests) content.append(action(test.path, () => { activeTab = 'impact'; renderDetail(test) }, 'review-link'))
+    if (!impact.tests.length) content.append(el('small', 'review-muted', 'No indexed test callers found.'))
+    if (currentDetail.provenance?.length) for (const item of currentDetail.provenance) {
+      if (item.callId) content.append(action('Trajectory · step ' + item.seq, () => parent.postMessage({ kind:'ai-infra-graph-trajectory', sessionId, actionSessionId:item.sessionId, callId:item.callId }, location.origin)))
+    }
+  }
+  function renderCoverage(content, file) {
+    const path = field('Project-relative coverage report', 'coverage/lcov.info')
+    content.append(el('p', 'review-muted', 'Import a report produced for the captured comparison. Supports LCOV, Istanbul, coverage.py, Clover and JaCoCo.'))
+    content.append(path, action('Import coverage', run(async () => {
+      const result = await call('coverage', { path:path.value })
+      message(result.imported + ' coverage file records imported.'); await loadImpact()
+    })))
+    if (file.coverage) {
+      const data = file.coverage
+      content.append(el('h4', '', 'Measured coverage'))
+      for (const [name,value] of [['File lines',data.whole],['Changed executable lines',data.changed],['Branches',data.branches]]) content.append(el('p', '', name + ' · ' + ratio(value)))
+      content.append(el('small', 'review-muted', data.unknownChanged + ' changed lines have no execution record.'))
+      for (const method of data.methods) content.append(action(method.name + ' · ' + ratio(method), () => focusLine(file.path, { line: method.line, side: 'after' }), 'review-link'))
+    }
+    content.append(action('Ask agent for missing tests', () => ask('Inspect changed behavior in ' + file.path + ' and measured coverage. Add focused tests for uncovered behavior and run the relevant test suite.')))
+  }
+  function renderRequirements(content) {
+    for (const check of [...(review.requirements ?? []), ...(review.evals ?? [])]) {
+      const item = el('div', 'review-requirement'); item.append(badge(check.status), el('strong', '', check.title), el('p', '', check.summary)); content.append(item)
+    }
+    for (const check of review.customRequirements ?? []) {
+      const item = el('div', 'review-requirement'); item.append(badge(check.status), el('strong', '', check.title), action(check.path, () => selectFile(check.path), 'review-link'), el('p', '', check.evidence)); content.append(item)
+    }
+    if (!selectedFile()) return
+    const title = field('Requirement'), evidence = field('Evidence or test result')
+    const outcome = select('Requirement status', [['unknown','Unknown'],['pass','Verified'],['fail','Unmet']])
+    content.append(title, evidence, outcome, action('Link requirement to file', run(async () => {
+      await updateSummary(await call('requirement',{ path:selected, title:title.value, evidence:evidence.value, status:outcome.value })); renderDetail()
+    })))
+    content.append(action('Check requirements with reviewer', () => { activeTab = 'findings'; renderDetail() }))
+  }
+  function renderRuntime(content) {
+    const values = review.measurements ?? {}
+    const traceList = el('div', 'review-runtime')
+    traceList.append(el('strong','','Available OpenTelemetry traces'))
+    const choices = select('Available traces',[])
+    choices.multiple = true; choices.size = 5
+    traceList.append(choices, action('Refresh traces',run(loadTraces)))
+    content.append(traceList)
+    async function loadTraces() {
+      const status = await get('runtime-traces',{},controller.signal)
+      if (!choices.isConnected) return
+      choices.replaceChildren()
+      for (const trace of status.traces ?? []) choices.append(new Option(trace.name + ' · ' + exact(trace.duration_ms) + ' ms · ' + trace.id.slice(0,8),trace.id))
+      if (!choices.length) choices.append(new Option('No collected traces yet',''))
+    }
+    void loadTraces().catch(reportError)
+    for (const phase of ['before', 'after']) {
+      const data = values[phase], group = el('div', 'review-runtime')
+      group.append(el('strong', '', titleCase(phase)))
+      if (data) {
+        group.append(el('p', '', data.route + ' · ' + data.samples + ' samples'), el('p', '', 'Median ' + exact(data.medianMs) + ' ms · p95 ' + exact(data.p95Ms) + ' ms'),
+          el('p', '', 'SQL spans / run ' + exact(data.sql) + ' · HTTP / run ' + exact(data.http) + ' · errors ' + data.errors))
+        for (const trace of data.traceIds) group.append(action(trace.slice(0, 12) + ' ↗', () => openRequest(trace), 'review-link'))
+        for (const node of data.slow.filter(node => node.path).slice(0, 3)) group.append(action(node.path + ' · ' + exact(node.durationMs) + ' ms', () => selectFile(node.path), 'review-link'))
+      } else group.append(el('small', 'review-muted', 'No samples assigned.'))
+      const traces = field('Trace IDs, separated by spaces')
+      group.append(traces, action('Use selected traces',()=>{traces.value=[...choices.selectedOptions].map(option=>option.value).filter(Boolean).join(' ')}), action('Assign ' + phase + ' samples', run(async () => {
+        await updateSummary(await call('measure', { side:phase, traces:traces.value.trim().split(/[ ,]+/).filter(Boolean) })); renderDetail()
+      })))
+      content.append(group)
+    }
+    if (values.before && values.after) {
+      const a = values.before, b = values.after
+      content.append(el('strong', '', 'Observed differences'), el('p', '', 'Median Δ ' + exact(b.medianMs - a.medianMs) + ' ms · p95 Δ ' +
+        exact(b.p95Ms - a.p95Ms) + ' ms · SQL Δ ' + exact(b.sql - a.sql)))
+      content.append(el('small', 'review-muted', 'Use matching conditions and request data. Samples are assigned by the reviewer.'))
+    }
+    for (const trace of review.exactTraces ?? []) if (!trace.archived) content.append(action('Task trace ' + trace.traceId.slice(0, 12), () => openRequest(trace.traceId), 'review-link'))
+    content.append(action('Open live Request Flow', () => openRequest()))
+  }
+  function renderHistory(content) {
+    const config = review.automatic ?? {capture:false,models:false,limit:3}
+    const capture = el('input'); capture.type = 'checkbox'; capture.checked = config.capture
+    const models = el('input'); models.type = 'checkbox'; models.checked = config.models
+    const captureLabel = el('label','review-check'); captureLabel.append(capture, ' Capture task source snapshots')
+    const modelsLabel = el('label','review-check'); modelsLabel.append(models, ' Automatically run 7 AI reviewers after a task')
+    const limit = field('Max changed files per automatic review',String(config.limit),'number'); limit.min='1'; limit.max='10'
+    const settings = el('div','review-form')
+    settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,limit,
+      el('small','review-muted','Capturing source adds work at the task boundaries. AI reviews use the selected Harness model and may consume tokens.'),
+      action('Save settings',run(async()=>{
+        review.automatic = await post({action:'settings',capture:capture.checked,models:models.checked,limit:Number(limit.value)})
+        message('Automatic review settings saved.'); if (currentDetail) renderDetail(); else {detail.replaceChildren();renderHistory(detail)}
+      })))
+    content.append(settings)
+    const verdict = review.verdict?.status ?? 'unrated'
+    content.append(el('h4', '', 'Review verdict · ' + verdict))
+    for (const value of ['approved', 'needs-changes', 'unrated']) content.append(action(titleCase(value), run(async () => {
+      await updateSummary(await call('verdict',{verdict:value})); if (currentDetail) renderDetail(); else {detail.replaceChildren();renderHistory(detail)}
+    })))
+    if (review.task) content.append(action('Task Replay & Trajectory', () => { close(); openHistory() }))
+    if (review.pr) {
+      content.append(el('h4', '', 'GitHub PR #' + review.pr.number))
+      const anchor = el('a', 'review-link', review.pr.title); anchor.href = review.pr.url; anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; content.append(anchor)
+      for (const comment of review.pr.comments ?? []) content.append(el('p', 'review-muted', comment.author + ' · ' + comment.path + ' · ' + comment.body))
+      const publication = select('GitHub review action', [['COMMENT','Comment'],['APPROVE','Approve'],['REQUEST_CHANGES','Request changes']])
+      const body = field('Review summary'), include = el('input'); include.type = 'checkbox'
+      const label = el('label', 'review-check'); label.append(include, ' Include open inline findings')
+      content.append(publication, body, label, action('Publish to GitHub…', run(async () => {
+        if (!window.confirm('Publish this review to GitHub PR #' + review.pr.number + '?')) return
+        const result = await call('publish', { event:publication.value, body:body.value, includeFindings:include.checked })
+        message('GitHub review published · ' + result.state)
+      })))
+    }
+    content.append(el('h4', '', 'Local review history'))
+    for (const entry of review.history ?? []) {
+      content.append(el('p', 'review-muted', new Date(entry.created).toLocaleString() + ' · ' + String(entry.base).slice(0, 12) + ' → ' +
+        String(entry.head).slice(0, 12) + ' · ' + entry.files + ' files'))
+      if (entry.saved) content.append(action('Restore saved snapshot', run(async () => {
+        review = await post({action:'restore',id:entry.id})
+        expanded.clear(); selectedLine = undefined; selectedMethod=undefined; offset = 0; fitPending=true; selected=review.files[0]?.path
+        setStatus(); renderSummary(); renderList()
+        if (selected) await selectFile(selected,true)
+        else {currentDetail=undefined;detail.replaceChildren();renderHistory(detail)}
+      }), 'review-link'))
+      else if (entry.base !== 'task' && !entry.base.startsWith('task-before:') && entry.head !== 'work') content.append(action('Open comparison', () => { source.value = 'git'; switchSource(); base.value = entry.base; target.value = entry.head; void load() }, 'review-link'))
+    }
+  }
+  switchSource()
+  return { open, close, get active() { return !pane.hidden } }
+}
