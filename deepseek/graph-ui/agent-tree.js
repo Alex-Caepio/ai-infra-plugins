@@ -77,6 +77,7 @@ export function renderAgentTree(tree, { state = new Set(), selectCall, trajector
         launch.title = 'Parent call ' + run.callId
         meta.append(launch)
       }
+      if (run.origin === 'review') meta.append(el('small', '', 'Graph Map AI Reviewer'))
       if (!run.local) meta.append(el('small', '', 'External executor · lifecycle only'))
       else if (!run.turns.length) meta.append(el('small', '', run.status === 'running' ? 'Waiting for first turn…' : 'No local turn recorded'))
       if (meta.childElementCount) item.append(meta)

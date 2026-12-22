@@ -131,7 +131,7 @@ export function createAgentTree(ctx, { projectFor, changed, settled, journal, di
   function start({ id, runId, parentSessionId, local: isLocal, provider }) {
     const launch = scope.getStore()
     if (!launch || launch.closed || launch.parentSessionId !== parentSessionId || !ordinal(launch.turnSeq)
-      || !launch.project || !validSessionId(id) || !validSessionId(runId) || active.has(runId)
+      || (launch.childId && launch.childId !== id) || !launch.project || !validSessionId(id) || !validSessionId(runId) || active.has(runId)
       || id === parentSessionId || isLocal && local.has(id)) return
     const parent = local.get(parentSessionId)
     const key = parentSessionId + ':' + launch.turnSeq
@@ -227,7 +227,8 @@ export function createAgentTree(ctx, { projectFor, changed, settled, journal, di
           // still live. Likewise, ending a parent turn never settles a child.
           const status = row.status ?? (active.has(row.runId) ? 'running' : 'unknown')
           const run = { ...row, local: !!row.local, status, turns: [], children: [] }
-          if (item.steps && calls.get(run.callId) !== 1) {
+          if (!run.callId) { run.callId = null; run.origin = 'review' }
+          else if (item.steps && calls.get(run.callId) !== 1) {
             run.callId = null
             tree.partial = true
           }
@@ -250,6 +251,12 @@ export function createAgentTree(ctx, { projectFor, changed, settled, journal, di
   }
   return {
     observe, read,
+    async launchReviewer({project,parentSessionId,turnSeq,childId},start) {
+      if (!ordinal(turnSeq)) return start()
+      const launch = { project, parentSessionId, turnSeq, childId, callId:'' }
+      try { return await scope.run(launch,start) }
+      finally { launch.closed = true }
+    },
     async prune(id, beforeMs) {
       if (!projectId(id) || !ordinal(beforeMs)) return 0
       await Promise.all([...pending].map(run => run.queue))
