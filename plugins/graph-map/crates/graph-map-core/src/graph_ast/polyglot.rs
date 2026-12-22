@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn extract_go(ctx: &mut ExtractCtx<'_>, root: Node<'_>) {
-    walk_go(ctx, root, 0, None, 0);
+    walk_go(ctx, root, 0, None, 0, &mut BTreeMap::new());
 }
 
 fn walk_go(
@@ -10,6 +10,7 @@ fn walk_go(
     depth: usize,
     owner_type: Option<&str>,
     fn_depth: usize,
+    vars: &mut BTreeMap<String, String>,
 ) {
     if depth >= MAX_WALK_DEPTH {
         return;
@@ -97,7 +98,7 @@ fn walk_go(
                     String::new(),
                 );
                 if let Some(t) = ty_node {
-                    walk_go(ctx, t, depth + 1, Some(&name), fn_depth);
+                    walk_go(ctx, t, depth + 1, Some(&name), fn_depth, vars);
                 }
             }
             return;
@@ -180,13 +181,17 @@ fn walk_go(
                 .child_by_field_name("name")
                 .map(|n| ctx.text(n).trim().to_owned())
                 .unwrap_or_default();
-            let recv_owner = node.child_by_field_name("receiver").and_then(|r| {
-                let raw = ctx.text(r);
-                raw.trim_matches(|c| matches!(c, '(' | ')' | ' '))
-                    .split_whitespace()
-                    .last()
-                    .map(|t| t.trim_start_matches('*').to_owned())
+            let mut local_vars = BTreeMap::new();
+            let recv_owner = node.child_by_field_name("receiver").and_then(|receiver| {
+                let mut cursor = receiver.walk();
+                let parameter = receiver.named_children(&mut cursor).next()?;
+                let ty = go_type(ctx, parameter.child_by_field_name("type")?);
+                go_bind_parameters(ctx, receiver, &mut local_vars);
+                Some(ty)
             });
+            if let Some(params) = node.child_by_field_name("parameters") {
+                go_bind_parameters(ctx, params, &mut local_vars);
+            }
             let body_node = node.child_by_field_name("body");
             let sig_end = body_node.map_or(node.end_byte(), |b| b.start_byte());
             let sig = header_without_comments(node, sig_end, ctx.source);
@@ -213,7 +218,51 @@ fn walk_go(
                 );
             }
             if let Some(body) = body_node {
-                walk_go(ctx, body, depth + 1, recv_owner.as_deref(), fn_depth + 1);
+                walk_go(
+                    ctx,
+                    body,
+                    depth + 1,
+                    recv_owner.as_deref(),
+                    fn_depth + 1,
+                    &mut local_vars,
+                );
+            }
+            return;
+        }
+        "var_spec" if fn_depth > 0 => {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let ty = go_type(ctx, ty);
+                let mut cursor = node.walk();
+                for name in node.children_by_field_name("name", &mut cursor) {
+                    vars.insert(ctx.text(name).to_owned(), ty.clone());
+                }
+            }
+        }
+        "short_var_declaration" => {
+            if let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                let mut left_cursor = left.walk();
+                let mut right_cursor = right.walk();
+                for (name, value) in left
+                    .named_children(&mut left_cursor)
+                    .zip(right.named_children(&mut right_cursor))
+                {
+                    if name.kind() == "identifier" {
+                        vars.remove(ctx.text(name));
+                        if let Some(ty) = go_expr_type(ctx, value, vars) {
+                            vars.insert(ctx.text(name).to_owned(), ty);
+                        }
+                    }
+                }
+            }
+        }
+        "block" => {
+            let mut scoped = vars.clone();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                walk_go(ctx, child, depth + 1, owner_type, fn_depth, &mut scoped);
             }
             return;
         }
@@ -243,13 +292,21 @@ fn walk_go(
                             owner_type.map(str::to_owned),
                             line,
                         );
+                        let receiver = go_expr_type(ctx, op, vars);
                         ctx.push_ref(AstRef {
-                            target_name: op_txt.to_owned(),
+                            target_name: receiver.clone().unwrap_or_else(|| op_txt.to_owned()),
                             member: Some(field_txt.to_owned()),
                             context: "call".to_owned(),
                             access: "call".to_owned(),
-                            member_kind: Some("function".to_owned()),
-                            owner_type: None,
+                            member_kind: Some(
+                                if receiver.is_some() {
+                                    "method"
+                                } else {
+                                    "function"
+                                }
+                                .to_owned(),
+                            ),
+                            owner_type: receiver,
                             enclosing_symbol: owner_type.map(str::to_owned),
                             is_static: false,
                             line,
@@ -292,13 +349,14 @@ fn walk_go(
             {
                 let op_txt = ctx.text(op).trim();
                 let field_txt = ctx.text(field).trim();
+                let receiver = go_expr_type(ctx, op, vars);
                 ctx.push_ref(AstRef {
-                    target_name: op_txt.to_owned(),
+                    target_name: receiver.clone().unwrap_or_else(|| op_txt.to_owned()),
                     member: Some(field_txt.to_owned()),
                     context: "field".to_owned(),
                     access: "read".to_owned(),
                     member_kind: Some("field".to_owned()),
-                    owner_type: None,
+                    owner_type: receiver,
                     enclosing_symbol: owner_type.map(str::to_owned),
                     is_static: false,
                     line: start_line(node),
@@ -310,8 +368,57 @@ fn walk_go(
     }
     for i in 0..node.child_count() {
         if let Some(ch) = node.child(i) {
-            walk_go(ctx, ch, depth + 1, owner_type, fn_depth);
+            walk_go(ctx, ch, depth + 1, owner_type, fn_depth, vars);
         }
+    }
+}
+
+fn go_type(ctx: &ExtractCtx<'_>, node: Node<'_>) -> String {
+    ctx.text(node)
+        .trim()
+        .trim_start_matches('*')
+        .split('[')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+fn go_bind_parameters(ctx: &ExtractCtx<'_>, params: Node<'_>, vars: &mut BTreeMap<String, String>) {
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        if let Some(ty) = param.child_by_field_name("type") {
+            let ty = go_type(ctx, ty);
+            let mut cursor = param.walk();
+            for name in param.children_by_field_name("name", &mut cursor) {
+                vars.insert(ctx.text(name).to_owned(), ty.clone());
+            }
+        }
+    }
+}
+
+fn go_expr_type(
+    ctx: &ExtractCtx<'_>,
+    node: Node<'_>,
+    vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    match node.kind() {
+        "identifier" => vars.get(ctx.text(node)).cloned(),
+        "composite_literal" => node.child_by_field_name("type").map(|ty| go_type(ctx, ty)),
+        "unary_expression" | "parenthesized_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find_map(|child| go_expr_type(ctx, child, vars))
+        }
+        "call_expression"
+            if node
+                .child_by_field_name("function")
+                .is_some_and(|f| ctx.text(f) == "new") =>
+        {
+            let args = node.child_by_field_name("arguments")?;
+            Some(go_type(ctx, args.named_child(0)?))
+        }
+        _ => None,
     }
 }
 

@@ -17,6 +17,7 @@ mod layout;
 mod memory_bridge_tests;
 mod render;
 mod surfaces;
+pub(crate) use surfaces::{graph_workbench_action, modal_graph_snapshot, modal_view_snapshot, persist_modal_view, restore_modal_snapshot};
 #[cfg(test)]
 mod tests;
 

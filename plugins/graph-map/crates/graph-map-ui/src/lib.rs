@@ -115,6 +115,70 @@ pub fn start() -> Result<(), JsValue> {
     init_dom()
 }
 
+/// A project-scoped snapshot of the workspace view and its rendered layout.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_workbench_snapshot() -> String {
+    graph_map::modal_graph_snapshot().to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_workbench_selection() -> String {
+    model::data("graph-explanation-selection").to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_workbench_save_view() -> String {
+    graph_map::persist_modal_view();
+    graph_map::modal_view_snapshot().to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub async fn graph_workbench_restore_view(snapshot: String) -> bool {
+    match serde_json::from_str::<V>(&snapshot) {
+        Ok(snapshot) => graph_map::restore_modal_snapshot(snapshot).await,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub async fn graph_workbench_action(action: String, key: String) -> bool {
+    graph_explanation::dismiss_workbench_menu();
+    graph_map::graph_workbench_action(&action, &key).await
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_workbench_close_menu() {
+    graph_explanation::dismiss_workbench_menu();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_workbench_show_explanation(subject: String, status: String, answer: String) {
+    graph_explanation::show_workbench_explanation(&subject, &status, &answer);
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_workbench_dialog(open: bool) {
+    dom::dialog("graph-workbench-dialog", open);
+}
+
+// Code View and its source preview can nest over an existing workbench
+// dialog. Keep their native focus and inert state on the same overlay stack.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn graph_code_dialog(id: String, open: bool) {
+    if id.starts_with("graph-code-dialog-") {
+        dom::dialog(&id, open);
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn init_dom() -> Result<(), JsValue> {
     apply_theme();

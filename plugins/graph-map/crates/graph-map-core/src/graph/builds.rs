@@ -122,6 +122,14 @@ impl Graphs {
         let Ok(thread) = std::thread::Builder::new()
             .name("harness-graph-watch".into())
             .spawn(move || {
+                // Older indexes can be ready without a new full sync. Seed
+                // their reference excerpts before consuming editor events.
+                if let Some(graphs) = weak_me.upgrade()
+                    && crate::graph_ir::GraphIrStore::exists(&graphs.store.state, &project_name)
+                    && let Ok(ir) = graphs.ir_store(&project_name)
+                {
+                    let _ = ir.seed_code_history(&watched_root);
+                }
                 loop {
                     if stop_thread.load(Ordering::Acquire) {
                         break;
@@ -310,6 +318,27 @@ impl Graphs {
         root: &Path,
         rel_paths: &[String],
     ) -> Result<Option<crate::graph_ir::IrUpdateDelta>> {
+        self.finalize_ir_update_delta_mode(project, root, rel_paths, false)
+    }
+
+    /// Drain any remaining workspace edits before sealing a completed task.
+    pub fn capture_graph_task(&self, project: &str, task: &crate::graph_ir::GraphTask) -> Result<Value> {
+        if self.setting(project)?["enabled"] != true || !crate::graph_ir::GraphIrStore::exists(&self.store.state, project) {
+            return Ok(json!({"available": false, "reason": "Graph index is not enabled."}));
+        }
+        let ir = self.ir_store(project)?;
+        if let Some(value) = ir.finalize_captured_graph_task(task)? { return Ok(value); }
+        let root = self.root(project)?;
+        let Some(delta) = self.finalize_ir_update_delta_mode(project, &root, &[], true)? else {
+            return Err(GraphError::unavailable("Graph index is still updating."));
+        };
+        self.emit_ir_invalidation_bus(project, &root, &delta);
+        ir.record_graph_task(task)
+    }
+
+    fn finalize_ir_update_delta_mode(
+        &self, project: &str, root: &Path, rel_paths: &[String], force_sync: bool,
+    ) -> Result<Option<crate::graph_ir::IrUpdateDelta>> {
         let plock = self.project_publish_lock(project);
         let _publish_guard = lock(&plock)?;
         let _guard = lock(&self.ir_write)?;
@@ -317,7 +346,7 @@ impl Graphs {
             return Ok(None);
         }
         let setting = self.setting(project)?;
-        let arch_only = rel_paths
+        let arch_only = !force_sync && rel_paths
             .iter()
             .all(|p| crate::graph_ast::is_graph_architecture_path(Path::new(p)));
         if setting["enabled"] != true {
@@ -375,12 +404,12 @@ impl Graphs {
         let started = Instant::now();
         let ir = self.ir_store(project)?;
         let (delta, is_sync_delta) =
-            if ir.summary_counts()?.is_none() || rel_paths.len() >= MAX_INCREMENTAL_BATCH {
+            if force_sync || ir.summary_counts()?.is_none() || rel_paths.len() >= MAX_INCREMENTAL_BATCH {
                 (Some(ir.sync_workspace_with_delta(root)?), true)
             } else {
                 (Some(ir.update_paths_with_delta(root, rel_paths)?), false)
             };
-        if !is_sync_delta
+        if (!is_sync_delta || force_sync)
             && delta.as_ref().is_some_and(|d| {
                 d.edited_files.is_empty()
                     && d.removed_files.is_empty()

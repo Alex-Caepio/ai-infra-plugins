@@ -14,7 +14,10 @@ pub(super) fn emit_sql_table_edges(
     let has_update = contains_sql_verb(&upper, "UPDATE") && contains_sql_verb(&upper, "SET");
     let has_delete = contains_sql_verb(&upper, "DELETE") && contains_sql_verb(&upper, "FROM");
     let has_truncate = contains_sql_verb(&upper, "TRUNCATE");
-    if !(has_select
+    let has_create = contains_sql_verb(&upper, "CREATE")
+        && (contains_sql_verb(&upper, "TABLE") || contains_sql_verb(&upper, "VIEW"));
+    if !(has_create
+        || has_select
         || has_insert
         || has_replace
         || has_merge
@@ -56,11 +59,39 @@ pub(super) fn emit_sql_table_edges(
     }
 
     let mut i = 0;
+    let mut delete_pending = false;
     while i < tokens.len() {
         let tok_up = tokens[i].to_ascii_uppercase();
+        if tok_up == "DELETE" {
+            delete_pending = true;
+        }
+        if has_create
+            && ctx.grammar != AstGrammar::Sql
+            && matches!(tok_up.as_str(), "TABLE" | "VIEW")
+        {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t.eq_ignore_ascii_case("IF")) {
+                j += 3;
+            }
+            if let Some(tbl) = tokens.get(j).and_then(|t| clean_sql_table_name(t)) {
+                ctx.push_semantic(
+                    "defines_table",
+                    format!("table:{tbl}"),
+                    source_symbol.clone(),
+                    line,
+                    sql,
+                );
+            }
+        }
         if tok_up == "FROM" && (has_select || has_delete) {
             let mut j = i + 1;
             let mut expect_table = true;
+            let access = if delete_pending {
+                delete_pending = false;
+                "writes_table"
+            } else {
+                "reads_table"
+            };
             while j < tokens.len() {
                 let raw = tokens[j];
                 let up = raw.to_ascii_uppercase();
@@ -107,7 +138,7 @@ pub(super) fn emit_sql_table_edges(
                 if expect_table && let Some(tbl) = clean_sql_table_name(raw) {
                     if !cte_names.contains(&tbl.to_ascii_lowercase()) {
                         ctx.push_semantic(
-                            "reads_table",
+                            access,
                             format!("table:{tbl}"),
                             source_symbol.clone(),
                             line,
@@ -293,6 +324,13 @@ pub(super) fn emit_semantic_from_call(
             || (recv_lower == "http" && matches!(callee_lower.as_str(), "handle" | "handlefunc"));
         if is_route_receiver && let Some(path_arg) = string_args.first() {
             let clean_path = path_arg.trim();
+            // Go's ServeMux allows method-prefixed patterns: "GET /users/{id}".
+            let (verb, clean_path) = clean_path
+                .split_once(' ')
+                .and_then(|(method, path)| {
+                    extract_http_verb_token(method).map(|method| (method, path))
+                })
+                .unwrap_or((verb, clean_path));
             if !clean_path.is_empty()
                 && (clean_path.starts_with('/')
                     || recv_lower.contains("route")
@@ -1066,6 +1104,10 @@ fn is_http_client_receiver(recv_lower: &str) -> bool {
             | "webclient"
             | "apiclient"
             | "restclient"
+            | "reqwest"
+            | "ureq"
+            | "urlsession"
+            | "net::http"
             | "client"
             | "api"
     ) || [
@@ -1114,14 +1156,16 @@ pub(super) fn emit_http_client_route_call(
         verb = Some(extract_explicit_http_verb(args_inner, string_args).unwrap_or("GET"));
     } else if is_http_client_receiver(recv_lower) {
         verb = match callee_lower {
-            "get" | "getasync" | "getjson" | "getforobject" | "getforentity" => Some("GET"),
-            "post" | "postasync" | "postjson" | "postforobject" | "postforentity" => Some("POST"),
+            "get" | "getasync" | "getjson" | "getforobject" | "getforentity" | "getstringasync"
+            | "getfromjsonasync" => Some("GET"),
+            "post" | "postasync" | "postjson" | "postforobject" | "postforentity"
+            | "postasjsonasync" => Some("POST"),
             "put" | "putasync" => Some("PUT"),
             "patch" | "patchasync" => Some("PATCH"),
             "delete" | "deleteasync" => Some("DELETE"),
             "head" => Some("HEAD"),
             "options" => Some("OPTIONS"),
-            "request" | "send" | "newrequest" => {
+            "request" | "send" | "newrequest" | "newrequestwithcontext" | "datatask" => {
                 Some(extract_explicit_http_verb(args_inner, string_args).unwrap_or("ANY"))
             }
             _ => None,

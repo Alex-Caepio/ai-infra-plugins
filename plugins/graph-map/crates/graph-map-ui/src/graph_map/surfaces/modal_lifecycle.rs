@@ -53,7 +53,7 @@ pub(in crate::graph_map) fn sync_modal_explain_button(view: Option<&V>, state: &
     dom::attr("graph-map-explain", "title", title);
 }
 
-pub(in crate::graph_map) fn render(view: &V) {
+pub(in crate::graph_map) fn render(view: &V, detail_changed: bool) {
     crate::graph_explanation::surface_map_context(
         MODAL_SURFACE.canvas,
         view,
@@ -228,6 +228,19 @@ pub(in crate::graph_map) fn render(view: &V) {
         invalidate_hover_cache("graph-map-canvas");
         let mut cam = load_surface_camera(MODAL_SURFACE);
         let fresh = cam.needs_measure || cam.plane_w <= 0.0 || cam.plane_h <= 0.0;
+        if detail_changed && !fresh && !cam.fit_mode {
+            let (vw, vh, measured) = viewport_size(MODAL_SURFACE.canvas);
+            if measured {
+                let anchor = m::take("graph-map-zoom-anchor");
+                cam.apply_viewport_cam(graph_viewport::rebase_camera_for_plane_at(
+                    cam.viewport_cam(),
+                    (cam.plane_w, cam.plane_h),
+                    (rendered.width, rendered.height),
+                    (vw, vh),
+                    (anchor[0].as_f64().unwrap_or(vw / 2.0), anchor[1].as_f64().unwrap_or(vh / 2.0)),
+                ));
+            }
+        }
         cam.plane_w = rendered.width;
         cam.plane_h = rendered.height;
         save_surface_camera(MODAL_SURFACE, &cam);
@@ -556,6 +569,9 @@ pub(in crate::graph_map) fn reconcile_view_state(
         };
     // Fit can change locally while this request is in flight.
     state["fit"] = current_fit;
+    if view["nodes"].is_array() {
+        state["auto_lod_level"] = json!(view["lod"].as_str().unwrap_or("full"));
+    }
     if view["scope"].is_string() && !at_base(view) && view["mode"] != "modules" {
         state["scope"] = view["scope"].clone();
     }
@@ -620,14 +636,29 @@ pub(in crate::graph_map) async fn load(quiet: bool) {
             {
                 return;
             }
-            let (next_state, retry) =
-                reconcile_view_state(state, &view, self::state()["fit"].clone(), &target);
+            let current = self::state();
+            // A quiet adaptive reload can finish after the user has already
+            // zoomed back to a different detail tier. Do not publish that stale map.
+            if quiet
+                && m::yes(&current["auto_lod"])
+                && build_scoped_map_path(&scope, &current, false) != path
+            {
+                return;
+            }
+            let previous = m::data(MODAL_SURFACE.view_key);
+            let detail_changed = previous.is_object()
+                && previous["scope"] == view["scope"]
+                && (previous["lod"] != view["lod"] || previous["min_weight"] != view["min_weight"]);
+            let (mut next_state, retry) =
+                reconcile_view_state(state, &view, current["fit"].clone(), &target);
+            next_state["zoom"] = current["zoom"].clone();
+            next_state["scale"] = current["scale"].clone();
             again = retry;
             m::set("graph-map", next_state.clone());
             m::set(MODAL_SURFACE.view_key, view.clone());
             dom::error("graph-map-error", "");
             dom::hidden("graph-map-stale-banner", true);
-            render(&view);
+            render(&view, detail_changed);
             ensure_surface_impact(MODAL_SURFACE, &next_state, Some(&view), false);
             if open()
                 && (view["state"] == "building"
@@ -1416,12 +1447,16 @@ pub async fn event(
             dom::disabled("graph-find-search", false);
             let changes = id == "graph-changes";
             state = anew(if changes { "work" } else { "" });
+            let saved = if changes { None } else { super::workbench::saved_modal_snapshot() };
+            if let Some(snapshot) = saved.as_ref() {
+                state = super::workbench::saved_modal_state(snapshot);
+            }
             if changes {
                 state["side_tab"] = json!("changes");
             }
             m::set("graph-map", state.clone());
-            dom::set_value("graph-map-filter", "");
-            dom::set_checked("graph-map-whole", false);
+            dom::set_value("graph-map-filter", &m::text(&state, "filter"));
+            dom::set_checked("graph-map-whole", m::yes(&state["whole"]));
             // A map begun anew has nothing searched in it.
             m::next("graph-find");
             dom::cancel_timer("graph-find-search");
@@ -1432,6 +1467,9 @@ pub async fn event(
             dom::hidden("graph-map-progress", true);
             dom::text("graph-map-zoom-level", "100%");
             blank();
+            if let Some(snapshot) = saved.as_ref() {
+                super::workbench::restore_modal_camera(snapshot);
+            }
             dom::text("graph-map-chosen", "");
             dom::text(
                 "graph-map-note",
@@ -1497,6 +1535,7 @@ pub async fn event(
             return true;
         }
         ("click", "graph-map-close", _) => {
+            super::workbench::persist_modal_view();
             dom::cancel_timer("graph-map-poll");
             dom::cancel_timer("graph-commit-graph-search");
             m::next(MODAL_SURFACE.map_epoch);
@@ -2128,7 +2167,7 @@ pub async fn event(
                 state["auto_lod"] = json!(false);
             } else {
                 state["lod"] = V::Null;
-                state["auto_lod"] = json!(true);
+                state["auto_lod"] = json!(clean.is_empty());
             }
             state["offset"] = json!(0);
         }

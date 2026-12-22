@@ -108,8 +108,7 @@ pub(super) const TOLD: usize = 30;
 pub const STEP: usize = 12;
 /// Places a picture of followed links holds.
 pub const FOLLOWED: usize = 60;
-/// Places of a folder that is spread out in the picture of the folder that
-/// holds it, drawn at once: the most linked first.
+/// Places of a folder unfolded by automatic hierarchy expansion, drawn at once.
 pub const HELD: usize = 20;
 /// Boxes a picture with spread-out folders holds, and how many of them are
 /// left to what the open folder itself holds, however much is spread out.
@@ -1850,6 +1849,7 @@ pub(super) struct ViewLimits {
     pub(super) held: usize,
     pub(super) own: usize,
     pub(super) drawn: usize,
+    pub(super) complete_directory: bool,
 }
 
 pub(super) const NORMAL_LIMITS: ViewLimits = ViewLimits {
@@ -1858,6 +1858,7 @@ pub(super) const NORMAL_LIMITS: ViewLimits = ViewLimits {
     held: HELD,
     own: OWN,
     drawn: DRAWN,
+    complete_directory: true,
 };
 
 pub(super) const WHOLE_LIMITS: ViewLimits = ViewLimits {
@@ -1866,6 +1867,7 @@ pub(super) const WHOLE_LIMITS: ViewLimits = ViewLimits {
     held: WHOLE_HELD,
     own: OWN,
     drawn: WHOLE_DRAWN,
+    complete_directory: false,
 };
 
 pub(crate) fn is_test_path(path: &str) -> bool {

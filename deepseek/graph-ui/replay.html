@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Graph Map Replay</title>
+  <link rel="stylesheet" href="./app.css">
+  <link rel="stylesheet" href="./embed.css">
+</head>
+<body class="graph-split-page">
+  <header class="graph-split-page-header">
+    <h1>Graph Map · Replay</h1>
+    <button id="graph-live-toggle" type="button" class="button compact" aria-pressed="false" title="Follow the running Harness task">● Live</button>
+    <span id="graph-live-state" role="status" aria-live="polite" hidden></span>
+    <span id="graph-split-status" role="status" aria-live="polite"></span>
+  </header>
+  <main id="graph-split-replay" aria-label="Graph Replay"></main>
+  <script type="module" src="./replay-pane.js"></script>
+</body>
+</html>

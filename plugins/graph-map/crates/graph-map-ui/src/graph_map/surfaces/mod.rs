@@ -6,6 +6,8 @@ mod inspector;
 mod interactions;
 mod modal_lifecycle;
 mod state_urls;
+mod workbench;
+pub(crate) use workbench::{graph_workbench_action, modal_graph_snapshot, modal_view_snapshot, persist_modal_view, restore_modal_snapshot};
 
 #[derive(Clone, Copy)]
 pub(super) struct MapSurface {

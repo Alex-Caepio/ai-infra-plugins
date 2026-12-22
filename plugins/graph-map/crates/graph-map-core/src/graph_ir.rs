@@ -7,7 +7,7 @@
 
 use crate::{
     GraphError, Result,
-    graph::file_types::{IGNORED_CODE_DIRS, is_minified_js},
+    graph::file_types::{GitIgnoredPaths, IGNORED_CODE_DIRS, is_minified_js},
     graph_ast::{
         self, AstFileExtraction, AstGrammar, AstRef, is_graph_architecture_path,
         is_graph_manifest_path, normalize_route_contract,
@@ -34,8 +34,17 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod code_history;
+mod cross_language;
+mod dependency_events;
+mod semantic_resolution;
+mod task_history;
+pub use dependency_events::DependencyChanges;
+use dependency_events::DependencySnapshot;
+pub use task_history::GraphTask;
+
 pub(crate) const NATIVE_IR_TOOL: &str = "native-tree-sitter-ir";
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "7";
 const DB_FILENAME: &str = "graph_ir.sqlite3";
 pub(crate) const MAX_IR_FILES: usize = 30_000;
 const MAX_WALK_DEPTH: usize = 64;
@@ -140,6 +149,7 @@ pub(crate) struct IrUpdateDelta {
     pub prev_semantic_anchor_files: Vec<String>,
     pub touched_di_files: Vec<String>,
     pub reexport_changed: bool,
+    pub dependency_changes: DependencyChanges,
 }
 
 /// Result returned by [`GraphIrStore::verify_path_or_symbol`] for read-only verification
@@ -190,6 +200,7 @@ struct ParsedUnit {
     mtime_ns: i64,
     sha256: String,
     ir: AstFileExtraction,
+    code_cache: String,
 }
 
 struct IrEdgeRow {
@@ -282,7 +293,77 @@ fn ro_store_cache() -> &'static Mutex<Vec<CachedRoEntry>> {
     RO_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Read one page of durable reference changes without opening a write transaction.
+pub fn dependency_history_page(
+    state: &Path,
+    project: &str,
+    before: Option<i64>,
+    since: Option<&str>,
+    after: Option<i64>,
+    through: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    let Some(store) = GraphIrStore::open_readonly_cached(state, project)? else {
+        return Ok(json!({"batches": [], "next_before": null}));
+    };
+    let since = since
+        .map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|date| {
+                    date.with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                })
+                .map_err(|_| GraphError::invalid("Invalid history start time."))
+        })
+        .transpose()?;
+    store.with_read_conn(|conn| {
+        dependency_events::history_page_range(
+            conn,
+            before,
+            since.as_deref(),
+            after,
+            through,
+            limit.clamp(1, 100),
+        )
+    })
+}
+
+pub fn graph_tasks(state: &Path, project: &str) -> Result<Value> {
+    let Some(store) = GraphIrStore::open_readonly_cached(state, project)? else {
+        return Ok(json!([]));
+    };
+    store.with_read_conn(task_history::list)
+}
+
+pub fn graph_task_comparison(state: &Path, project: &str, task: &GraphTask) -> Result<Value> {
+    let Some(store) = GraphIrStore::open_readonly_cached(state, project)? else {
+        return Err(GraphError::missing("No graph index is available."));
+    };
+    store.with_read_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let comparison = task_history::comparison(&tx, task)?;
+        tx.commit()?;
+        Ok(comparison)
+    })
+}
+
 impl GraphIrStore {
+    pub(crate) fn finalize_captured_graph_task(&self, task: &GraphTask) -> Result<Option<Value>> {
+        let mut conn = lock_conn(&self.conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = task_history::finalize_captured(&tx, task)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn record_graph_task(&self, task: &GraphTask) -> Result<Value> {
+        let mut conn = lock_conn(&self.conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = task_history::record(&tx, task)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// Opens (or initializes) `<state>/graphs/<project>/graph_ir.sqlite3` with custody checks and WAL mode.
     pub(crate) fn open(state: &Path, project: &str) -> Result<Self> {
         validate_project_id(project)?;
@@ -351,6 +432,7 @@ impl GraphIrStore {
                  relation TEXT NOT NULL,
                  context TEXT,
                  line INTEGER NOT NULL,
+                 target_anchor_line INTEGER,
                  confidence TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_ir_edges_source_file ON ir_edges(source_file);
@@ -395,6 +477,24 @@ impl GraphIrStore {
              );
              CREATE INDEX IF NOT EXISTS idx_ir_unresolved_source ON ir_unresolved_imports(source_file);
              CREATE INDEX IF NOT EXISTS idx_ir_unresolved_specifier ON ir_unresolved_imports(specifier);
+             CREATE TABLE IF NOT EXISTS ir_dependency_history(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at TEXT NOT NULL,
+                 payload TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_ir_dependency_history_at ON ir_dependency_history(at);
+             CREATE TABLE IF NOT EXISTS ir_task_graphs(hash TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS ir_task_starts(
+                 session_id TEXT NOT NULL, turn_seq INTEGER NOT NULL,
+                 graph_hash TEXT NOT NULL, history_id INTEGER NOT NULL,
+                 PRIMARY KEY(session_id, turn_seq)
+             );
+             CREATE TABLE IF NOT EXISTS ir_task_comparisons(
+                 session_id TEXT NOT NULL, turn_seq INTEGER NOT NULL, task_json TEXT NOT NULL,
+                 started_at TEXT NOT NULL, before_hash TEXT NOT NULL, after_hash TEXT NOT NULL,
+                 from_id INTEGER NOT NULL, through_id INTEGER NOT NULL, comparison_json TEXT NOT NULL,
+                 PRIMARY KEY(session_id, turn_seq)
+             );
              CREATE TABLE IF NOT EXISTS ir_summary(
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  files INTEGER NOT NULL,
@@ -406,7 +506,13 @@ impl GraphIrStore {
                  max_files INTEGER NOT NULL DEFAULT 30000
              );",
         )?;
+        code_history::init(&conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO ir_meta(key,value) VALUES ('task_file_history_since',?1)",
+            [util::now_millis_rfc3339()],
+        )?;
         ensure_column(&conn, "ir_symbols", "is_test", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "ir_edges", "target_anchor_line", "INTEGER")?;
         ensure_column(
             &conn,
             "ir_summary",
@@ -446,6 +552,7 @@ impl GraphIrStore {
                 if has_legacy_files {
                     tx.execute_batch(
                         "DELETE FROM ir_files;
+                         DELETE FROM ir_code_cache;
                          DELETE FROM ir_symbols;
                          DELETE FROM ir_edges;
                          DELETE FROM ir_semantic_edges;
@@ -455,6 +562,16 @@ impl GraphIrStore {
                          DELETE FROM ir_symbol_refs;
                          DELETE FROM ir_summary;",
                     )?;
+                    let _ = bump_meta_write_epoch(&tx)?;
+                }
+            }
+            if (3..7).contains(&prev_schema_num) {
+                // Reparse only languages whose extraction or resolution changed. Task history is independent.
+                let updated = tx.execute(
+                    "UPDATE ir_files SET mtime_ns = -1 WHERE language IN ('rust','go','c','cpp','php','blade','typescript','tsx','javascript','python','java','csharp','ruby','kotlin','swift','scala','sql')",
+                    [],
+                )?;
+                if updated != 0 {
                     let _ = bump_meta_write_epoch(&tx)?;
                 }
             }
@@ -692,12 +809,14 @@ impl GraphIrStore {
         }
         let real_root = fs::canonicalize(root)?;
         let (walked, truncated) = walk_workspace_code_files(&real_root)?;
+        self.seed_code_history(&real_root)?;
         let files_scanned = walked.len();
         let known_files: BTreeSet<String> = walked.iter().map(|w| w.rel_path.clone()).collect();
         let manifest_stamp = compute_root_manifest_stamp(&real_root);
         let git_head = current_git_head(&real_root);
+        let semantic_stamp = semantic_resolution::tool_stamp();
 
-        let (existing, prev_manifest_stamp, prev_git_head, mut epoch_before) = {
+        let (existing, prev_manifest_stamp, prev_git_head, prev_semantic_stamp, mut epoch_before) = {
             let conn = lock_conn(&self.conn)?;
             let mut stmt = conn.prepare("SELECT path, size, mtime_ns FROM ir_files")?;
             let rows = stmt.query_map([], |row| {
@@ -727,7 +846,14 @@ impl GraphIrStore {
                 .optional()?;
             let epoch = read_meta_write_epoch(&conn);
             self.write_epoch.store(epoch, Ordering::Release);
-            (map, prev_stamp, prev_head, epoch)
+            let previous_semantic: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM ir_meta WHERE key = 'semantic_tool_stamp'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            (map, prev_stamp, prev_head, previous_semantic, epoch)
         };
 
         let removed: Vec<String> = existing
@@ -735,9 +861,17 @@ impl GraphIrStore {
             .filter(|path| !known_files.contains(*path))
             .cloned()
             .collect();
+        let semantic_changed_tools =
+            prev_semantic_stamp.as_deref() != Some(semantic_stamp.as_str());
         let stale_paths: Vec<String> = walked
             .iter()
-            .filter(|w| existing.get(&w.rel_path) != Some(&(w.size, w.mtime_ns)))
+            .filter(|w| {
+                existing.get(&w.rel_path) != Some(&(w.size, w.mtime_ns))
+                    || (semantic_changed_tools
+                        && AstGrammar::from_rel_path(&w.rel_path).is_some_and(|grammar| {
+                            semantic_resolution::supported_language(grammar.label())
+                        }))
+            })
             .map(|w| w.rel_path.clone())
             .collect();
         let manifest_changed = prev_manifest_stamp.as_deref() != Some(manifest_stamp.as_str());
@@ -808,6 +942,7 @@ impl GraphIrStore {
                     &conn,
                     &affected_targets,
                     &skip_re_resolve,
+                    &parsed_units,
                     manifest_changed,
                     &[],
                     Some(&manifests),
@@ -829,6 +964,7 @@ impl GraphIrStore {
             prev_semantic_anchor_files,
             touched_di_files,
             reexport_changed,
+            dependency_changes,
         ) = loop {
             let missing_re_resolve: Vec<String> = pending_re_resolve
                 .iter()
@@ -858,6 +994,7 @@ impl GraphIrStore {
                         &conn,
                         &affected_targets,
                         &skip_re_resolve,
+                        &parsed_units,
                         manifest_changed,
                         &[],
                         Some(&manifests),
@@ -892,6 +1029,24 @@ impl GraphIrStore {
                 .chain(parsed_units.iter().map(|u| &u.rel_path))
                 .cloned()
                 .collect();
+            let live_files: BTreeSet<&str> = if is_incremental_update {
+                touched_before
+                    .iter()
+                    .chain(&pending_re_resolve)
+                    .chain(&pre_tx_incoming)
+                    .map(String::as_str)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let previous_dependencies = DependencySnapshot::read(&tx, &live_files)?;
+            let previous_bridges = if is_incremental_update {
+                DependencySnapshot::read_bridges(&tx)?
+            } else {
+                DependencySnapshot::default()
+            };
+            let previous_files = dependency_events::indexed_files(&tx, &touched_before)?;
+            let mut code_updates: Vec<_> = parsed_units.iter().collect();
             let PrevReexportSemanticState {
                 prev_reexports,
                 prev_sem_targets,
@@ -926,6 +1081,7 @@ impl GraphIrStore {
                     )?;
                 } else if let Some(unit) = parsed_re_resolve.get(path) {
                     upsert_parsed_file(&tx, unit, &now)?;
+                    code_updates.push(unit);
                     update_reexport_index_for_units(
                         &mut reexports,
                         &[],
@@ -942,6 +1098,36 @@ impl GraphIrStore {
                 }
             }
 
+            let mut bridge_dirty = cross_language::reconcile(&tx, &real_root)?;
+            let mut dependency_changes =
+                previous_dependencies.changes(DependencySnapshot::read(&tx, &live_files)?);
+            if is_incremental_update {
+                let bridge_changes =
+                    previous_bridges.changes(DependencySnapshot::read_bridges(&tx)?);
+                bridge_dirty.extend(
+                    bridge_changes
+                        .sites
+                        .iter()
+                        .map(|site| site.edge.source_file.clone()),
+                );
+                dependency_changes.merge(bridge_changes);
+            }
+            let mut resolved_paths = pending_re_resolve.clone();
+            resolved_paths.extend(bridge_dirty);
+            resolved_paths.sort();
+            resolved_paths.dedup();
+            if !live_files.is_empty() {
+                let current_files = dependency_events::indexed_files(&tx, &touched_before)?;
+                dependency_changes.set_file_changes(&previous_files, &current_files);
+            }
+            dependency_changes.record(&tx)?;
+            code_history::save(
+                &tx,
+                &dependency_changes,
+                &previous_files,
+                &code_updates,
+                &removed,
+            )?;
             let reexp_changed =
                 !compute_reexport_changed_files(&prev_reexports, &removed, &parsed_units)
                     .is_empty();
@@ -956,6 +1142,7 @@ impl GraphIrStore {
             upsert_meta(&tx, "updated_at", &now)?;
             upsert_meta(&tx, "workspace_root", &real_root.to_string_lossy())?;
             upsert_meta(&tx, "manifest_stamp", &manifest_stamp)?;
+            upsert_meta(&tx, "semantic_tool_stamp", &semantic_stamp)?;
             if let Some(ref head) = git_head {
                 upsert_meta(&tx, "git_head", head)?;
             } else {
@@ -967,13 +1154,14 @@ impl GraphIrStore {
             store_reexport_cache(&self.reexport_cache, next_epoch, reexports);
             break (
                 summary,
-                pending_re_resolve,
+                resolved_paths,
                 semantic_changed,
                 pre_tx_incoming,
                 post_sem_targets,
                 prev_sem_anchors,
                 post_di_files,
                 reexp_changed,
+                dependency_changes,
             );
         };
 
@@ -1009,6 +1197,7 @@ impl GraphIrStore {
             prev_semantic_anchor_files,
             touched_di_files,
             reexport_changed,
+            dependency_changes,
         })
     }
 
@@ -1054,6 +1243,15 @@ impl GraphIrStore {
             });
         }
 
+        if normalized.iter().any(|rel| {
+            Path::new(rel)
+                .file_name()
+                .is_some_and(|name| name == ".gitignore")
+        }) {
+            return self.sync_workspace_with_delta(&real_root);
+        }
+        let ignored = GitIgnoredPaths::read(&real_root);
+
         let mut manifest_changed = false;
         let mut manifest_langs: BTreeSet<&'static str> = BTreeSet::new();
         let mut parse_candidates = BTreeSet::new();
@@ -1062,6 +1260,11 @@ impl GraphIrStore {
         let mut skipped = 0usize;
 
         for rel in &normalized {
+            if ignored.contains(rel) {
+                removed.push(rel.clone());
+                removed_prefixes.push(format!("{}/", rel.trim_end_matches('/')));
+                continue;
+            }
             let p = Path::new(rel);
             if is_graph_architecture_path(p) {
                 continue;
@@ -1069,7 +1272,11 @@ impl GraphIrStore {
             if is_graph_manifest_path(p) {
                 manifest_changed = true;
                 collect_manifest_languages(p, &mut manifest_langs);
-                continue;
+                // Executable build manifests (Package.swift, build.gradle.kts,
+                // setup.py, project.scala) are source files as well.
+                if !is_supported_code_rel(rel) {
+                    continue;
+                }
             }
             let full = real_root.join(rel);
             match fs::symlink_metadata(&full) {
@@ -1087,6 +1294,7 @@ impl GraphIrStore {
                         &mut parse_candidates,
                         &mut manifest_changed,
                         &mut manifest_langs,
+                        &ignored,
                     );
                 }
                 Ok(_) | Err(_) => {
@@ -1133,6 +1341,7 @@ impl GraphIrStore {
             prev_semantic_anchor_files,
             touched_di_files,
             reexport_changed,
+            dependency_changes,
         ) = loop {
             let (
                 existing_files,
@@ -1201,6 +1410,7 @@ impl GraphIrStore {
                             &conn,
                             &affected_targets,
                             &skip_re_resolve,
+                            &parsed_units,
                             manifest_changed,
                             &manifest_lang_vec,
                             Some(&manifests),
@@ -1241,6 +1451,7 @@ impl GraphIrStore {
                     Vec::new(),
                     Vec::new(),
                     false,
+                    DependencyChanges::default(),
                 );
             }
 
@@ -1304,6 +1515,16 @@ impl GraphIrStore {
                 .chain(parsed_units.iter().map(|u| &u.rel_path))
                 .cloned()
                 .collect();
+            let live_files: BTreeSet<&str> = touched_before
+                .iter()
+                .chain(&re_resolve_paths)
+                .chain(&pre_tx_incoming)
+                .map(String::as_str)
+                .collect();
+            let previous_dependencies = DependencySnapshot::read(&tx, &live_files)?;
+            let previous_bridges = DependencySnapshot::read_bridges(&tx)?;
+            let previous_files = dependency_events::indexed_files(&tx, &touched_before)?;
+            let mut code_updates: Vec<_> = parsed_units.iter().collect();
             let PrevReexportSemanticState {
                 prev_reexports,
                 prev_sem_targets,
@@ -1347,6 +1568,7 @@ impl GraphIrStore {
                         )?;
                     } else if let Some(unit) = parsed_re_resolve.get(path) {
                         upsert_parsed_file(&tx, unit, &now)?;
+                        code_updates.push(unit);
                         update_reexport_index_for_units(
                             &mut reexports,
                             &[],
@@ -1364,6 +1586,33 @@ impl GraphIrStore {
                 }
             }
 
+            let mut bridge_dirty = cross_language::reconcile(&tx, &real_root)?;
+            let mut dependency_changes =
+                previous_dependencies.changes(DependencySnapshot::read(&tx, &live_files)?);
+            let bridge_changes = previous_bridges.changes(DependencySnapshot::read_bridges(&tx)?);
+            bridge_dirty.extend(
+                bridge_changes
+                    .sites
+                    .iter()
+                    .map(|site| site.edge.source_file.clone()),
+            );
+            dependency_changes.merge(bridge_changes);
+            let mut resolved_paths = re_resolve_paths.clone();
+            resolved_paths.extend(bridge_dirty);
+            resolved_paths.sort();
+            resolved_paths.dedup();
+            if !live_files.is_empty() {
+                let current_files = dependency_events::indexed_files(&tx, &touched_before)?;
+                dependency_changes.set_file_changes(&previous_files, &current_files);
+            }
+            dependency_changes.record(&tx)?;
+            code_history::save(
+                &tx,
+                &dependency_changes,
+                &previous_files,
+                &code_updates,
+                &removed_vec_pre,
+            )?;
             let reexp_changed =
                 !compute_reexport_changed_files(&prev_reexports, &removed_vec_pre, &parsed_units)
                     .is_empty();
@@ -1398,13 +1647,14 @@ impl GraphIrStore {
                 actually_removed,
                 summary,
                 removed_vec_pre,
-                re_resolve_paths,
+                resolved_paths,
                 semantic_changed,
                 pre_tx_incoming,
                 post_sem_targets,
                 prev_sem_anchors,
                 post_di_files,
                 reexp_changed,
+                dependency_changes,
             );
         };
 
@@ -1432,6 +1682,7 @@ impl GraphIrStore {
             prev_semantic_anchor_files,
             touched_di_files,
             reexport_changed,
+            dependency_changes,
         })
     }
 
@@ -3245,6 +3496,7 @@ fn collect_dir_update_candidates(
     parse_candidates: &mut BTreeSet<String>,
     manifest_changed: &mut bool,
     manifest_langs: &mut BTreeSet<&'static str>,
+    ignored: &GitIgnoredPaths,
 ) {
     let mut queue = VecDeque::new();
     queue.push_back((
@@ -3276,6 +3528,9 @@ fn collect_dir_update_candidates(
             } else {
                 format!("{prefix}/{}", name_str.as_ref())
             };
+            if ignored.contains(&rel) {
+                continue;
+            }
             if meta.is_dir() {
                 let leaf = rel.rsplit('/').next().unwrap_or(&rel);
                 if depth < MAX_WALK_DEPTH
@@ -3289,7 +3544,8 @@ fn collect_dir_update_candidates(
                 if is_graph_manifest_path(p) {
                     *manifest_changed = true;
                     collect_manifest_languages(p, manifest_langs);
-                } else if is_supported_code_rel(&rel) && meta.len() <= MAX_FILE_BYTES {
+                }
+                if is_supported_code_rel(&rel) && meta.len() <= MAX_FILE_BYTES {
                     parse_candidates.insert(rel);
                     if parse_candidates.len() >= MAX_IR_FILES {
                         break;
@@ -3301,6 +3557,7 @@ fn collect_dir_update_candidates(
 }
 
 pub(crate) fn compute_root_manifest_stamp(real_root: &Path) -> String {
+    let ignored = GitIgnoredPaths::read(real_root);
     let mut entries = Vec::new();
     let mut queue = VecDeque::new();
     queue.push_back((real_root.to_path_buf(), String::new(), 0usize));
@@ -3328,6 +3585,9 @@ pub(crate) fn compute_root_manifest_stamp(real_root: &Path) -> String {
             } else {
                 format!("{prefix}/{name_str}")
             };
+            if ignored.contains(&rel) {
+                continue;
+            }
             if meta.is_dir() {
                 if depth < MAX_WALK_DEPTH
                     && !IGNORED_CODE_DIRS.contains(&name_str)
@@ -3343,7 +3603,19 @@ pub(crate) fn compute_root_manifest_stamp(real_root: &Path) -> String {
             entries.push(format!("{rel}:{}:{}", meta.len(), mtime_nanos(&meta)));
         }
     }
+    // Build directories are normally ignored; this compiler database is metadata for source resolution.
+    let build_db = real_root.join("build/compile_commands.json");
+    if let Ok(meta) = fs::symlink_metadata(&build_db) {
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            entries.push(format!(
+                "build/compile_commands.json:{}:{}",
+                meta.len(),
+                mtime_nanos(&meta)
+            ));
+        }
+    }
     entries.sort();
+    entries.dedup();
     entries.join("|")
 }
 
@@ -3352,7 +3624,7 @@ fn collect_manifest_languages(path: &Path, langs: &mut BTreeSet<&'static str>) {
         return;
     };
     match name.to_ascii_lowercase().as_str() {
-        "cargo.toml" => {
+        "cargo.toml" | "rust-project.json" => {
             langs.insert("rust");
         }
         "package.json" | "tsconfig.json" | "jsconfig.json" => {
@@ -3363,11 +3635,48 @@ fn collect_manifest_languages(path: &Path, langs: &mut BTreeSet<&'static str>) {
         "composer.json" => {
             langs.insert("php");
         }
-        "pyproject.toml" => {
+        "pyproject.toml" | "pyrightconfig.json" | "setup.py" | "setup.cfg" | "requirements.txt" => {
             langs.insert("python");
         }
-        "go.mod" => {
+        "go.mod" | "go.work" => {
             langs.insert("go");
+        }
+        "compile_commands.json" | "compile_flags.txt" => {
+            langs.insert("c");
+            langs.insert("cpp");
+            langs.insert("swift");
+        }
+        "pom.xml"
+        | "build.gradle"
+        | "build.gradle.kts"
+        | "settings.gradle"
+        | "settings.gradle.kts"
+        | ".project"
+        | ".classpath" => {
+            langs.insert("java");
+            langs.insert("kotlin");
+        }
+        "global.json" | "directory.build.props" | "directory.build.targets" => {
+            langs.insert("csharp");
+        }
+        "gemfile" | "gemfile.lock" => {
+            langs.insert("ruby");
+        }
+        "package.swift" | "package.resolved" | "buildserver.json" => {
+            langs.insert("swift");
+        }
+        "build.sbt" | "project.scala" | "build.properties" => {
+            langs.insert("scala");
+        }
+        other
+            if [".csproj", ".sln", ".slnx"]
+                .iter()
+                .any(|ext| other.ends_with(ext)) =>
+        {
+            langs.insert("csharp");
+        }
+        other if other.ends_with(".gemspec") => {
+            langs.insert("ruby");
         }
         _ => {}
     }
@@ -3384,6 +3693,7 @@ fn parse_paths_parallel(real_root: &Path, paths: &[String]) -> (Vec<ParsedUnit>,
                 skipped += 1;
             }
         }
+        semantic_resolution::enrich(real_root, &mut units);
         return (units, skipped);
     }
 
@@ -3417,6 +3727,7 @@ fn parse_paths_parallel(real_root: &Path, paths: &[String]) -> (Vec<ParsedUnit>,
 
     let mut combined: Vec<ParsedUnit> = chunks.into_iter().flatten().collect();
     combined.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    semantic_resolution::enrich(real_root, &mut combined);
     (combined, skipped_count.into_inner())
 }
 
@@ -3747,16 +4058,118 @@ fn collect_reexport_chain_dependents(
     Ok((out, reexp_barrels))
 }
 
+/// New or removed declarations can resolve (or invalidate) call sites
+/// that previously had no incoming edge. Use the existing inverted identifier index.
+fn collect_symbol_dependents(
+    conn: &Connection,
+    affected: &BTreeSet<String>,
+    parsed: &[ParsedUnit],
+    skip: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    type DeclarationKey = (String, String, Option<String>, bool, Option<String>);
+    let semantic_enabled = semantic_resolution::enabled();
+    let mut available = BTreeMap::new();
+    let mut family = |path: &str| match AstGrammar::from_rel_path(path) {
+        Some(AstGrammar::Rust) => Some("rust"),
+        Some(AstGrammar::Go) => Some("go"),
+        Some(AstGrammar::C | AstGrammar::Cpp) => Some("c-family"),
+        Some(grammar)
+            if semantic_enabled
+                && *available.entry(grammar.label()).or_insert_with(|| {
+                    semantic_resolution::available_language(grammar.label())
+                }) =>
+        {
+            Some(match grammar {
+                AstGrammar::Php | AstGrammar::Blade => "php",
+                AstGrammar::TypeScript | AstGrammar::Tsx | AstGrammar::JavaScript => "ts-js",
+                AstGrammar::Java | AstGrammar::Kotlin | AstGrammar::Scala => "jvm",
+                _ => grammar.label(),
+            })
+        }
+        _ => None,
+    };
+    let mut by_family: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let parsed_by_path: BTreeMap<_, _> = parsed.iter().map(|unit| (&unit.rel_path, unit)).collect();
+    let mut stmt = conn.prepare_cached("SELECT name, kind, parent_name, COALESCE(length(body_fingerprint), 0) > 0, signature FROM ir_symbols WHERE file_path=?1")?;
+    for path in affected {
+        let Some(lang) = family(path) else { continue };
+        let previous: BTreeSet<DeclarationKey> = stmt
+            .query_map([path], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let current: BTreeSet<DeclarationKey> = parsed_by_path
+            .get(path)
+            .into_iter()
+            .flat_map(|unit| &unit.ir.declarations)
+            .map(|d| {
+                (
+                    d.entity.name.clone(),
+                    d.entity.kind.clone(),
+                    d.entity
+                        .parent
+                        .as_ref()
+                        .filter(|parent| *parent != path)
+                        .cloned(),
+                    !d.body_fingerprint.is_empty(),
+                    (!d.signature.is_empty()).then(|| d.signature.clone()),
+                )
+            })
+            .collect();
+        for (name, _, _, _, _) in previous.symmetric_difference(&current) {
+            let short = name
+                .rsplit("::")
+                .next()
+                .unwrap_or(name)
+                .to_ascii_lowercase();
+            if short.len() >= 2 {
+                by_family.entry(lang).or_default().insert(short);
+            }
+        }
+    }
+    let mut dependents = BTreeSet::new();
+    for (lang, tokens) in by_family {
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        for chunk in tokens.chunks(200) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT DISTINCT file_path FROM ir_symbol_refs WHERE token_lower IN ({placeholders})"
+            );
+            let mut query = conn.prepare(&sql)?;
+            for row in
+                query.query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, String>(0))?
+            {
+                let path = row?;
+                if family(&path) == Some(lang) && !skip.contains(&path) {
+                    dependents.insert(path);
+                }
+            }
+        }
+    }
+    Ok(dependents)
+}
+
 fn collect_affected_dependents(
     conn: &Connection,
     affected_targets: &BTreeSet<String>,
     skip_files: &BTreeSet<String>,
+    parsed_units: &[ParsedUnit],
     manifest_changed: bool,
     manifest_langs: &[&str],
     manifests_opt: Option<&ManifestIndex>,
     crate_map_opt: Option<&CratePackageMap>,
 ) -> Result<Vec<String>> {
-    let mut candidates = BTreeSet::new();
+    let mut candidates =
+        collect_symbol_dependents(conn, affected_targets, parsed_units, skip_files)?;
     for src in query_incoming_callers_from_conn(conn, affected_targets)? {
         if !skip_files.contains(&src) {
             candidates.insert(src);
@@ -4074,6 +4487,7 @@ fn mtime_nanos(meta: &fs::Metadata) -> i64 {
 }
 
 fn walk_workspace_code_files(real_root: &Path) -> Result<(Vec<WalkedFile>, bool)> {
+    let ignored = GitIgnoredPaths::read(real_root);
     let mut out = Vec::new();
     let mut truncated = false;
     let mut queue = VecDeque::new();
@@ -4100,6 +4514,9 @@ fn walk_workspace_code_files(real_root: &Path) -> Result<(Vec<WalkedFile>, bool)
             } else {
                 format!("{prefix}/{}", name_str.as_ref())
             };
+            if ignored.contains(&rel) {
+                continue;
+            }
             if meta.is_dir() {
                 let leaf = rel.rsplit('/').next().unwrap_or(&rel);
                 if depth < MAX_WALK_DEPTH && !IGNORED_CODE_DIRS.contains(&leaf) {
@@ -4171,6 +4588,7 @@ fn parse_workspace_file(real_root: &Path, rel_path: &str) -> Option<ParsedUnit> 
         size,
         mtime_ns,
         sha256,
+        code_cache: code_history::capture(&source, &ir),
         ir,
     })
 }
@@ -4319,8 +4737,23 @@ fn upsert_parsed_file(tx: &Transaction<'_>, unit: &ParsedUnit, now: &str) -> Res
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for edge in &unit.ir.semantic_edges {
-            let source_symbol =
+            let mut source_symbol =
                 resolve_source_symbol_for_line(&unit.ir, edge.source_symbol.as_deref(), edge.line);
+            if edge.kind == "exposes_route" {
+                if let Some(hint) = edge.source_symbol.as_deref() {
+                    let mut matching = unit.ir.declarations.iter().filter(|decl| {
+                        matches!(
+                            decl.entity.kind.as_str(),
+                            "function" | "method" | "constructor"
+                        ) && decl_matches_hint(decl, Some(hint))
+                            && edge.line <= decl.end_line
+                            && edge.line.saturating_add(12) >= decl.start_line
+                    });
+                    if let Some(decl) = matching.next().filter(|_| matching.next().is_none()) {
+                        source_symbol = Some(decl.entity.id.clone());
+                    }
+                }
+            }
             sem_stmt.execute(params![
                 unit.rel_path,
                 edge.kind,
@@ -4368,6 +4801,8 @@ fn load_persisted_ir_extractions(
     paths: &[String],
 ) -> Result<BTreeMap<String, AstFileExtraction>> {
     let mut out = BTreeMap::new();
+    let semantic_enabled = semantic_resolution::enabled();
+    let mut available = BTreeMap::new();
     if paths.is_empty() {
         return Ok(out);
     }
@@ -4386,6 +4821,13 @@ fn load_persisted_ir_extractions(
         for row in rows {
             let (fp, json_str) = row?;
             if let Ok(ir) = serde_json::from_str::<AstFileExtraction>(&json_str) {
+                if semantic_enabled
+                    && *available
+                        .entry(ir.language.clone())
+                        .or_insert_with(|| semantic_resolution::available_language(&ir.language))
+                {
+                    continue;
+                }
                 out.insert(fp, ir);
             }
         }
@@ -4401,8 +4843,10 @@ fn update_reexport_index_for_units(
     for rel in removed {
         index.by_file.remove(rel);
         index.declared_by_file.remove(rel);
+        index.remove_workspace_file(rel);
     }
     for unit in parsed_units {
+        index.replace_workspace_file(&unit.ir);
         let rel = &unit.rel_path;
         let decls = index.declared_by_file.entry(rel.clone()).or_default();
         decls.clear();
@@ -4483,7 +4927,7 @@ fn canonical_sem_target(kind: &str, target: &str) -> String {
 
 fn semantic_anchor_priority(kind: &str) -> u8 {
     match kind {
-        "writes_table" | "publishes_event" | "exposes_route" | "di_binds" => 0u8,
+        "defines_table" | "writes_table" | "publishes_event" | "exposes_route" | "di_binds" => 0u8,
         _ => 1u8,
     }
 }
@@ -4602,7 +5046,12 @@ fn emit_semantic_nodes_and_links(
     let mut emitted_semantic_nodes: BTreeMap<String, String> = BTreeMap::new();
     let mut di_groups: BTreeMap<(&str, Option<&str>, u32, &str), Vec<String>> = BTreeMap::new();
     for edge in sem_edges {
-        if !file_set.contains(edge.file_path.as_str()) {
+        if !file_set.contains(edge.file_path.as_str())
+            || matches!(
+                edge.kind.as_str(),
+                "ffi_export" | "ffi_import" | "ffi_call" | "ffi_candidate" | "process_call"
+            )
+        {
             continue;
         }
         let target_key = canonical_sem_target(&edge.kind, &edge.target);
@@ -5090,17 +5539,29 @@ fn collect_post_semantic_delta(
 fn build_reexport_index_from_db(conn: &Connection) -> Result<ReexportIndex> {
     let mut index = ReexportIndex::default();
     {
-        let mut stmt = conn.prepare("SELECT file_path, kind, name, parent_name FROM ir_symbols")?;
+        let mut stmt = conn.prepare("SELECT s.file_path, s.kind, s.name, s.parent_name, s.body_fingerprint, f.namespace, s.modifiers_json FROM ir_symbols s JOIN ir_files f ON f.path = s.file_path")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })?;
         for row in rows {
-            let (file_path, kind, name, parent_name) = row?;
+            let (file_path, kind, name, parent_name, body, namespace, modifiers) = row?;
+            index.record_workspace_symbol(
+                &file_path,
+                &kind,
+                &name,
+                parent_name.as_deref(),
+                body.as_ref().is_some_and(|s| !s.is_empty()),
+                namespace.as_deref(),
+                modifiers.contains("\"file_local\""),
+            );
             if parent_name.is_none() || !matches!(kind.as_str(), "method" | "field" | "property") {
                 index
                     .declared_by_file
@@ -5168,13 +5629,14 @@ fn replace_file_edges_for_ir(
     reexports: &ReexportIndex,
     crate_map: &CratePackageMap,
 ) -> Result<()> {
-    tx.execute("DELETE FROM ir_edges WHERE source_file = ?1", [rel_path])?;
+    tx.execute("DELETE FROM ir_edges WHERE source_file = ?1 AND (context IS NULL OR context NOT LIKE 'bridge:%')", [rel_path])?;
     tx.execute(
         "DELETE FROM ir_unresolved_imports WHERE source_file = ?1",
         [rel_path],
     )?;
-    let (rows, unresolved) =
+    let (mut rows, unresolved) =
         extract_ir_edges_for_file(rel_path, ir, known_files, manifests, reexports, crate_map);
+    apply_semantic_calls(tx, ir, known_files, &mut rows)?;
     let mut stmt = tx.prepare_cached(
         "INSERT INTO ir_edges(
             source_file, source_symbol, target_file, target_symbol,
@@ -5207,6 +5669,149 @@ fn replace_file_edges_for_ir(
             i64::from(row.line)
         ])?;
     }
+    Ok(())
+}
+
+/// Resolve compiler locations against the current symbol table after all edited files have
+/// been inserted. A name and enclosing range must agree, so a pointer variable or stale
+/// location cannot masquerade as an arbitrary method.
+fn apply_semantic_calls(
+    tx: &Transaction<'_>,
+    ir: &AstFileExtraction,
+    known: &BTreeSet<String>,
+    rows: &mut Vec<IrEdgeRow>,
+) -> Result<()> {
+    if ir.semantic_calls.is_empty() {
+        return Ok(());
+    }
+    let mut statement = tx.prepare_cached("SELECT symbol_id, kind, name, start_line, end_line, COALESCE(length(body_fingerprint),0)>0 FROM ir_symbols WHERE file_path=?1 AND start_line<=?2 AND end_line>=?2 AND kind IN ('function','method','constructor','macro','class','struct','enum','type','object','record')")?;
+    struct Resolved<'a> {
+        call: &'a graph_ast::SemanticCall,
+        id: String,
+        kind: String,
+        body: bool,
+    }
+    let mut resolved = Vec::new();
+    for call in &ir.semantic_calls {
+        if !known.contains(&call.target_file) {
+            continue;
+        }
+        let candidates =
+            statement.query_map(params![call.target_file, call.target_line], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, u32>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            })?;
+        let mut matching = Vec::new();
+        let mut fallback = Vec::new();
+        for candidate in candidates {
+            let candidate = candidate?;
+            let name = candidate
+                .2
+                .rsplit([':', '.', '\\'])
+                .next()
+                .unwrap_or(&candidate.2);
+            let name = name.trim_matches('`');
+            if !call.target_name.is_empty() && name == call.target_name.trim_matches('`') {
+                matching.push(candidate);
+            } else if call.provider.starts_with("lsp_") && name == call.token.trim_matches('`') {
+                fallback.push(candidate);
+            }
+        }
+        if matching.is_empty() {
+            matching = fallback;
+        }
+        matching.sort_by_key(|candidate| {
+            (
+                candidate.4.saturating_sub(candidate.3),
+                std::cmp::Reverse(candidate.3),
+            )
+        });
+        if let Some(first) = matching.first() {
+            if matching
+                .get(1)
+                .is_some_and(|other| other.3 == first.3 && other.4 == first.4)
+            {
+                continue;
+            }
+            resolved.push(Resolved {
+                call,
+                id: first.0.clone(),
+                kind: first.1.clone(),
+                body: first.5,
+            });
+        }
+    }
+    // The compiler's exact overload wins over a conflicting LSP answer. Prefer a body
+    // to its declaration when the other provider can resolve it. Macro expansion calls
+    // and possible runtime implementations are separate relationships.
+    let mut authoritative = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    let same_site = |a: &graph_ast::SemanticCall, b: &graph_ast::SemanticCall| {
+        a.line == b.line && a.column == b.column && a.token == b.token
+    };
+    let mut new_rows = Vec::new();
+    for item in &resolved {
+        let call = item.call;
+        if !call.possible && call.provider != "clang_macro" && item.kind != "macro" {
+            let better = resolved.iter().any(|other| {
+                !other.call.possible
+                    && other.call.provider != "clang_macro"
+                    && other.kind != "macro"
+                    && same_site(call, other.call)
+                    && other.id != item.id
+                    && ((other.body && !item.body)
+                        || (other.body == item.body
+                            && other.call.provider == "clang_compiler"
+                            && call.provider != "clang_compiler"))
+            });
+            if better {
+                continue;
+            }
+        }
+        let source = resolve_source_symbol_for_line(ir, None, call.line);
+        if call.target_file == ir.rel_path && source.as_deref() == Some(item.id.as_str()) {
+            continue;
+        }
+        if !call.possible || call.provider == "lsp_definition" {
+            authoritative.insert((call.line, call.token.as_str()));
+        }
+        if !emitted.insert((
+            call.line,
+            call.target_file.as_str(),
+            item.id.as_str(),
+            call.possible,
+        )) {
+            continue;
+        }
+        new_rows.push(IrEdgeRow {
+            source_file: ir.rel_path.clone(),
+            source_symbol: source,
+            target_file: call.target_file.clone(),
+            target_symbol: Some(item.id.clone()),
+            relation: "calls".to_owned(),
+            context: Some(call.provider.clone()),
+            line: call.line,
+            confidence: if call.possible {
+                "INFERRED"
+            } else {
+                "EXTRACTED"
+            }
+            .to_owned(),
+        });
+    }
+    rows.retain(|row| {
+        row.relation != "calls"
+            || !row.target_symbol.as_deref().is_some_and(|symbol| {
+                authoritative.contains(&(row.line, symbol.rsplit("::").next().unwrap_or(symbol)))
+            })
+    });
+    rows.extend(new_rows);
     Ok(())
 }
 
@@ -5712,6 +6317,7 @@ fn is_type_kind(kind: &str) -> bool {
             | "interface"
             | "trait"
             | "struct"
+            | "union"
             | "enum"
             | "protocol"
             | "object"
@@ -6116,7 +6722,7 @@ impl<'a> SymbolResolutionMaps<'a> {
             if let Some(id) = self.by_symbol_id.get(&(file_path, hint)) {
                 return id.clone();
             }
-            if let Some((parent, member)) = hint.split_once("::") {
+            if let Some((parent, member)) = hint.rsplit_once("::") {
                 let clean_member = member.trim_start_matches('$');
                 if let Some(cands) = self
                     .by_member
@@ -6625,6 +7231,50 @@ fn build_node_link_payload(
 mod tests {
     use super::*;
     use crate::graph_map::Index;
+
+    #[test]
+    fn sync_and_updates_skip_gitignored_cache_but_keep_tracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("var/cache")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            assert_eq!(crate::util::git_run(&root, &args, 5).unwrap().code, 0);
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join(".gitignore"), "/var/\n").unwrap();
+        fs::write(
+            root.join("var/cache/Generated.php"),
+            "<?php class Generated {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("var/Tracked.php"), "<?php class Tracked {}\n").unwrap();
+        git(&["add", "-f", "var/Tracked.php"]);
+        fs::write(root.join("src/App.php"), "<?php class App {}\n").unwrap();
+        let store = GraphIrStore::open(&dir.path().join("state"), "ignored").unwrap();
+        assert_eq!(store.sync_workspace(&root).unwrap().summary.files, 2);
+        assert_eq!(
+            store
+                .update_paths(
+                    &root,
+                    &["var/cache".into(), "var/cache/Generated.php".into()]
+                )
+                .unwrap()
+                .summary
+                .files,
+            2
+        );
+        fs::write(root.join(".gitignore"), "/var/\n/src/\n").unwrap();
+        assert_eq!(
+            store
+                .update_paths(&root, &[".gitignore".into()])
+                .unwrap()
+                .summary
+                .files,
+            1
+        );
+    }
 
     #[test]
     fn sync_workspace_indexes_multi_language_project_and_skips_unchanged() {
@@ -7531,6 +8181,304 @@ mod tests {
                 .load_file_extraction_if_fresh(&root, "src/callers/c000.ts")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn cross_language_contracts_create_direct_anchored_links_and_update_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let files = [
+            (
+                "frontend/api.ts",
+                "export function load() {\n return fetch('/api/orders/42');\n}\n",
+            ),
+            ("frontend/tool.js", "console.log('tool');\n"),
+            (
+                "backend/service.py",
+                "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/orders/{order_id}')\ndef get_order(order_id: int):\n return db.execute('SELECT * FROM orders WHERE id = ?', order_id)\n",
+            ),
+            (
+                "worker/save.go",
+                "package worker\nfunc save() {\n db.Exec(\"INSERT INTO orders (id) VALUES (?)\", 1)\n}\n",
+            ),
+            (
+                "schema/orders.sql",
+                "CREATE TABLE orders (\n id INTEGER PRIMARY KEY\n);\n",
+            ),
+            ("native/engine.c", "int add(int a, int b) { return a+b; }\n"),
+            (
+                "native/rust.rs",
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn rust_add(a: i32) -> i32 { a + 1 }\n",
+            ),
+            (
+                "native/caller.c",
+                "extern int rust_add(int);\nint bridge(void) { return rust_add(1); }\n",
+            ),
+            (
+                "backend/bridge.py",
+                "import ctypes\nimport subprocess\nlib = ctypes.CDLL('libengine.so')\ndef invoke():\n return lib.add(2, 3)\ndef script():\n return subprocess.run(['node', 'frontend/tool.js'])\n",
+            ),
+            (
+                "native/cgo.go",
+                "package native\nimport \"C\"\nfunc invoke() {\n C.add(2, 3)\n}\n",
+            ),
+        ];
+        for (path, content) in files {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+        let store = GraphIrStore::open(&tmp.path().join("state"), "cross-language").unwrap();
+        let stats = store.sync_workspace(&root).unwrap();
+        assert_eq!(stats.files_parsed as usize, files.len());
+        let conn = Connection::open(store.db_path()).unwrap();
+        for (source, target, line, anchor, kind) in [
+            ("frontend/api.ts", "backend/service.py", 2, 3, "bridge:api|"),
+            (
+                "backend/service.py",
+                "worker/save.go",
+                5,
+                3,
+                "bridge:database|",
+            ),
+            (
+                "backend/service.py",
+                "schema/orders.sql",
+                5,
+                1,
+                "bridge:database|",
+            ),
+            (
+                "worker/save.go",
+                "schema/orders.sql",
+                3,
+                1,
+                "bridge:database|",
+            ),
+            ("backend/bridge.py", "native/engine.c", 5, 1, "bridge:ffi|"),
+            ("native/caller.c", "native/rust.rs", 2, 2, "bridge:ffi|"),
+            ("native/cgo.go", "native/engine.c", 4, 1, "bridge:ffi|"),
+            (
+                "backend/bridge.py",
+                "frontend/tool.js",
+                7,
+                1,
+                "bridge:process|",
+            ),
+        ] {
+            let rows:i64 = conn.query_row("SELECT count(*) FROM ir_edges WHERE source_file=?1 AND target_file=?2 AND line=?3 AND target_anchor_line=?4 AND context LIKE ?5",params![source,target,line,anchor,format!("{kind}%")],|r|r.get(0)).unwrap();
+            assert!(
+                rows > 0,
+                "missing {kind} {source}:{line} -> {target}:{anchor}"
+            );
+        }
+        let api_target: String = conn
+            .query_row(
+                "SELECT target_symbol FROM ir_edges WHERE context LIKE 'bridge:api|%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(api_target.contains("get_order"), "{api_target}");
+        assert_eq!(store.sync_workspace(&root).unwrap().files_parsed, 0);
+        fs::write(root.join("backend/service.py"),"from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/products/{order_id}')\ndef get_order(order_id: int):\n return db.execute('SELECT * FROM orders WHERE id = ?', order_id)\n").unwrap();
+        let delta = store
+            .update_paths_with_delta(&root, &["backend/service.py".to_owned()])
+            .unwrap();
+        assert!(
+            delta
+                .re_resolved_files
+                .contains(&"frontend/api.ts".to_owned())
+        );
+        assert!(
+            delta
+                .dependency_changes
+                .sites
+                .iter()
+                .any(|site| site.change == "removed"
+                    && site.edge.source_file == "frontend/api.ts"
+                    && site.edge.target_anchor_line == Some(3))
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM ir_edges WHERE context LIKE 'bridge:api|%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn executable_manifest_edits_reindex_the_source_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Package.swift"), "func initial() {}\n").unwrap();
+        let store = GraphIrStore::open(&tmp.path().join("state"), "manifest-source").unwrap();
+        store.sync_workspace(&root).unwrap();
+        fs::write(root.join("Package.swift"), "func revised() {}\n").unwrap();
+        let update = store
+            .update_paths(&root, &["Package.swift".to_owned()])
+            .unwrap();
+        assert_eq!(update.files_parsed, 1);
+        let conn = lock_conn(&store.conn).unwrap();
+        let count: i64 = conn.query_row("SELECT count(*) FROM ir_symbols WHERE file_path='Package.swift' AND name='revised'", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn semantic_edges_anchor_distinct_overloads_and_mark_possible_implementations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let source = "class Engine { public: int run(int); int run(double); };\nint Engine::run(int x) { return x; }\nint Engine::run(double x) { return int(x); }\n#define RUN(e) (e).run(3)\nint dispatch(Engine e) {\n return e.run(1.0) + RUN(e);\n}\n";
+        fs::write(root.join("engine.cpp"), source).unwrap();
+        let store = GraphIrStore::open(&tmp.path().join("state"), "compiler-refs").unwrap();
+        store.sync_workspace(&root).unwrap();
+        let mut ir = graph_ast::parse_file_ir("engine.cpp", source).unwrap();
+        let reference =
+            |column, target_line, token: &str, provider: &str, possible| graph_ast::SemanticCall {
+                line: 6,
+                column,
+                token: token.to_owned(),
+                target_file: "engine.cpp".to_owned(),
+                target_line,
+                target_name: "run".to_owned(),
+                provider: provider.to_owned(),
+                possible,
+                ..Default::default()
+            };
+        ir.semantic_calls = vec![
+            reference(10, 3, "run", "clang_compiler", false),
+            reference(21, 2, "RUN", "clang_macro", false),
+            reference(10, 2, "run", "lsp_implementation", true),
+        ];
+        let mut conn = lock_conn(&store.conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut rows = Vec::new();
+        apply_semantic_calls(
+            &tx,
+            &ir,
+            &BTreeSet::from(["engine.cpp".to_owned()]),
+            &mut rows,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        let direct = rows
+            .iter()
+            .find(|row| row.context.as_deref() == Some("clang_compiler"))
+            .unwrap();
+        let expanded = rows
+            .iter()
+            .find(|row| row.context.as_deref() == Some("clang_macro"))
+            .unwrap();
+        assert_ne!(direct.target_symbol, expanded.target_symbol);
+        assert!(direct.target_symbol.as_deref().unwrap().ends_with(":L3"));
+        assert!(expanded.target_symbol.as_deref().unwrap().ends_with(":L2"));
+        assert!(rows.iter().any(|row| row.confidence == "INFERRED"));
+    }
+
+    #[test]
+    fn native_language_call_sites_resolve_to_implementation_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let samples = [
+            (
+                "rust/lib.rs",
+                "struct Engine;\nimpl Engine {\n fn first(&self) {\n  self.second();\n  Self::second(self);\n }\n fn second(&self) {}\n}\n",
+            ),
+            (
+                "go/engine.go",
+                "package engine\ntype Engine struct{}\nfunc (e *Engine) First() {\n e.Second()\n}\n",
+            ),
+            (
+                "go/worker.go",
+                "package engine\nfunc (e *Engine) Second() {}\n",
+            ),
+            ("c/api.h", "int next(int value);\n"),
+            (
+                "c/api.c",
+                "#include \"api.h\"\nint next(int value) {\n return value + 1;\n}\n",
+            ),
+            (
+                "c/main.c",
+                "#include \"api.h\"\nint start(void) {\n return next(1);\n}\n",
+            ),
+            (
+                "cpp/engine.hpp",
+                "namespace demo {\nclass Engine {\npublic:\n void first();\n void second();\n};\n}\n",
+            ),
+            (
+                "cpp/engine.cpp",
+                "#include \"engine.hpp\"\nvoid demo::Engine::first() {\n this->second();\n second();\n}\nvoid demo::Engine::second() {}\n",
+            ),
+            (
+                "cpp/consumer.cpp",
+                "#include \"engine.hpp\"\nvoid use(demo::Engine& e) {\n e.second();\n}\n",
+            ),
+        ];
+        for (path, source) in samples {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, source).unwrap();
+        }
+        let store = GraphIrStore::open(&dir.path().join("state"), "polyglot").unwrap();
+        let stats = store.sync_workspace(&root).unwrap();
+        assert_eq!(stats.files_parsed as usize, samples.len());
+        let conn = Connection::open(store.db_path()).unwrap();
+        for (source, target, symbol, line) in [
+            ("rust/lib.rs", "rust/lib.rs", "Engine::second", 4),
+            ("rust/lib.rs", "rust/lib.rs", "Engine::second", 5),
+            ("go/engine.go", "go/worker.go", "Engine::Second", 4),
+            ("c/main.c", "c/api.c", "next", 3),
+            (
+                "cpp/engine.cpp",
+                "cpp/engine.cpp",
+                "demo::Engine::second",
+                3,
+            ),
+            (
+                "cpp/engine.cpp",
+                "cpp/engine.cpp",
+                "demo::Engine::second",
+                4,
+            ),
+            (
+                "cpp/consumer.cpp",
+                "cpp/engine.cpp",
+                "demo::Engine::second",
+                3,
+            ),
+        ] {
+            let count: i64 = conn.query_row("SELECT count(*) FROM ir_edges WHERE source_file=?1 AND target_file=?2 AND target_symbol=?3 AND line=?4 AND source_symbol IS NOT NULL AND relation='calls'", params![source, target, symbol, line], |row| row.get(0)).unwrap();
+            assert!(
+                count > 0,
+                "missing call from {source}:{line} to {target}#{symbol}"
+            );
+        }
+        assert_eq!(store.sync_workspace(&root).unwrap().files_parsed, 0);
+        fs::write(
+            root.join("go/consumer.go"),
+            "package engine\nfunc Use(e *Engine) {\n e.Later()\n}\n",
+        )
+        .unwrap();
+        store
+            .update_paths(&root, &["go/consumer.go".into()])
+            .unwrap();
+        fs::write(
+            root.join("go/unrelated_filename.go"),
+            "package engine\nfunc (e *Engine) Later() {}\n",
+        )
+        .unwrap();
+        store
+            .update_paths(&root, &["go/unrelated_filename.go".into()])
+            .unwrap();
+        let count: i64 = conn.query_row("SELECT count(*) FROM ir_edges WHERE source_file='go/consumer.go' AND target_file='go/unrelated_filename.go' AND target_symbol='Engine::Later' AND relation='calls' AND line=3", [], |row| row.get(0)).unwrap();
+        assert_eq!(
+            count, 1,
+            "new declarations must resolve previously unlinked call sites"
         );
     }
 

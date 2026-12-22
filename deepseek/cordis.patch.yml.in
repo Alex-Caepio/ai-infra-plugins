@@ -1,0 +1,28 @@
+- insert:
+    - id: infra-PLUGIN
+      name: ./entry.mjs
+
+    - id: infra-PLUGIN-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      inject: [aiInfra_PLUGIN]
+      config:
+        serverName: PLUGIN
+        transport: stdio
+        command: !!js ctx.get('aiInfra_PLUGIN').command
+        args: [mcp]
+        cwd: !!js ctx.get('aiInfra_PLUGIN').root
+        env:
+          AI_INFRA_ROOT: !!js ctx.get('aiInfra_PLUGIN').root
+          AI_INFRA_RESTRICT_ROOT: '1'
+        toolLoading: on-demand
+        toolCallTimeoutMs: TIMEOUT_MS
+        failOnStartupError: true
+
+    - id: infra-PLUGIN-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      inject: [aiInfra_PLUGIN]
+      config:
+        providerName: ai-infra-PLUGIN
+        includeDefaultRoots: false
+        bundledSkillDir: !!js ctx.get('aiInfra_PLUGIN').skills
+        watch: false

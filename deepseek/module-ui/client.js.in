@@ -1,0 +1,158 @@
+// Harness supplies React and the conversation view slots.
+window.__ModuleLoader__.load({
+  id: PACKAGE_NAME,
+  factory: require => {
+    const { createElement: h, useEffect, useRef, useState } = require('react')
+    const inject = ['slots', 'uiConversation', 'uiSession']
+    const modules = MODULE_CATALOG
+    const theme = {
+      ink: 'var(--dsw-alias-label-primary, #24262d)',
+      muted: 'var(--dsw-alias-label-secondary, #717681)',
+      border: 'var(--dsw-alias-border-l3, #d9dce2)',
+      panel: 'var(--dsw-alias-bg-layer-1, #fff)',
+      surface: 'var(--dsw-alias-bg-l2, #f7f8fa)',
+      accent: 'var(--dsw-alias-state-business-primary, #5666e9)',
+    }
+    const control = {
+      font: 'inherit', fontSize: 13, color: theme.ink, background: theme.panel,
+      border: `1px solid ${theme.border}`, borderRadius: 6, minHeight: 32, padding: '6px 9px', boxSizing: 'border-box',
+    }
+    const buttonStyle = { ...control, cursor: 'pointer', fontWeight: 550 }
+    const section = { border: `1px solid ${theme.border}`, borderRadius: 10, padding: 14, minWidth: 0, background: theme.panel, alignSelf: 'start' }
+    const muted = { color: theme.muted, fontSize: 12, lineHeight: 1.5 }
+    const label = key => key.replaceAll('_', ' ').replace(/\b[a-z]/g, c => c.toUpperCase())
+    const primitive = value => value === null || ['string', 'number', 'boolean'].includes(typeof value)
+    function valueText(value) {
+      if (value === null || value === undefined) return '—'
+      if (typeof value === 'boolean') return value ? 'Yes' : 'No'
+      return String(value)
+    }
+    function detail(data) {
+      return h('details', { style: { marginTop: 10 } },
+        h('summary', { style: { ...muted, cursor: 'pointer' } }, 'Full engine result'),
+        h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 11, background: theme.surface, padding: 8, maxHeight: 380, overflow: 'auto', borderRadius: 5 } }, JSON.stringify(data, null, 2)))
+    }
+    function Metrics({ data }) {
+      const pairs = []
+      const groups = ['counts', 'summary', 'stats', 'measured', 'estimated_tokens', 'layers', 'loop_thresholds']
+      for (const [key, val] of Object.entries(data)) {
+        if (primitive(val) && key !== 'text' && (typeof val === 'number' || typeof val === 'boolean' || ['status', 'state', 'mode', 'preset', 'authority', 'branch', 'active_signature', 'active_writer_lock', 'edition'].includes(key))) {
+          pairs.push([label(key), val])
+        }
+      }
+      for (const group of groups) {
+        const source = data[group]
+        if (source && typeof source === 'object' && !Array.isArray(source)) {
+          for (const [key, val] of Object.entries(source)) if (primitive(val)) pairs.push([label(group) + ' · ' + label(key), val])
+        }
+      }
+      if (!pairs.length) return null
+      return h('dl', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(100px,1fr))', gap: 8, margin: '12px 0' } }, pairs.slice(0, 20).map(([key, val], index) => h('div', { key: `${key}-${index}`, style: { background: theme.surface, borderRadius: 7, padding: '9px 10px', minWidth: 0 } },
+        h('dt', { style: { ...muted, fontSize: 11, marginBottom: 4 } }, key),
+        h('dd', { style: { margin: 0, fontSize: typeof val === 'number' ? 19 : 14, fontWeight: 650, overflowWrap: 'anywhere' } }, valueText(val)))))
+    }
+    function Table({ title, data }) {
+      const rows = Array.isArray(data) ? data : Object.entries(data).map(([name, value]) => ({ name, ...(value && typeof value === 'object' ? value : { value }) }))
+      if (!rows.length) return h('div', { style: { ...muted, padding: '8px 0' } }, `${label(title)}: nothing recorded yet.`)
+      const entries = rows.map(row => row && typeof row === 'object' && !Array.isArray(row) ? row : { value: row })
+      const keys = [...new Set(entries.flatMap(row => Object.keys(row).filter(key => primitive(row[key]))))]
+      const priority = ['id','name','title','status','state','kind','source','target','from','to','path','session_id','capsule_id','skill','form','valid','available','message','result']
+      const columns = [...priority.filter(key => keys.includes(key)), ...keys.filter(key => !priority.includes(key))].slice(0, 5)
+      if (!columns.length) return h('div', { style: muted }, `${rows.length} ${label(title).toLowerCase()} (see engine result).`)
+      const cell = { padding: '7px 8px', textAlign: 'left', verticalAlign: 'top', borderBottom: `1px solid ${theme.border}`, overflowWrap: 'anywhere', maxWidth: 260 }
+      return h('div', { style: { margin: '12px 0' } },
+        h('div', { style: { fontWeight: 600, fontSize: 13, marginBottom: 5 } }, `${label(title)} (${rows.length})`),
+        h('div', { style: { overflowX: 'auto', maxHeight: 320, border: `1px solid ${theme.border}`, borderRadius: 6 } },
+          h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
+            h('thead', { style: { background: theme.surface } }, h('tr', null, columns.map(key => h('th', { key, style: { ...cell, whiteSpace: 'nowrap' } }, label(key))))),
+            h('tbody', null, entries.slice(0, 100).map((row, i) => h('tr', { key: i }, columns.map(key => h('td', { key, style: cell }, valueText(row[key])))))))),
+        rows.length > 100 && h('p', { style: muted }, 'Showing the first 100 rows.'))
+    }
+    function Result({ state, action }) {
+      if (!state) return null
+      if (state.pending) return h('p', { role: 'status', style: muted }, 'Running…')
+      if (state.error) return h('p', { role: 'alert', style: { color: 'var(--dsw-alias-label-danger, #c94444)', fontSize: 12, whiteSpace: 'pre-wrap' } }, state.error)
+      if (state.empty) return h('p', { style: muted }, state.empty)
+      const data = state.data
+      if (data === undefined) return null
+      if (!data || typeof data !== 'object') return h('p', null, valueText(data))
+      const tables = [...new Set([...action.tables, ...Object.keys(data).filter(key => Array.isArray(data[key]) && data[key].length && key !== 'stderr_tail')])]
+      const summaryText = [data.text, data.message, data.automatic_memory?.reason].filter(x => typeof x === 'string')
+      return h('div', null,
+        h(Metrics, { data }),
+        summaryText.map((text, i) => h('p', { key: i, style: muted }, text)),
+        tables.filter(key => data[key] && typeof data[key] === 'object').map(key => h(Table, { key, title: key, data: data[key] })),
+        detail(data))
+    }
+    function initialValues(action) {
+      return Object.fromEntries(action.fields.map(field => [field.name, field.initial]))
+    }
+    function ModuleView({ spec, sessionId, useSessions, useProjection }) {
+      const originalDirectory = useSessions(sessions => sessions.byId[sessionId]?.cwd)
+      const directory = useProjection('workingDirectory') ?? originalDirectory
+      const host = useProjection('workingDirectoryHost')
+      const [values, setValues] = useState(() => Object.fromEntries(spec.actions.map(action => [action.id, initialValues(action)])))
+      const [results, setResults] = useState({})
+      const lifecycle = useRef()
+      async function execute(action, inputs, controller) {
+        if (!directory || host || !controller || controller.signal.aborted) return
+        setResults(previous => ({ ...previous, [action.id]: { pending: true } }))
+        try {
+          const url = new URL(`ai-infra/modules/${spec.id}/${action.id}`, document.baseURI)
+          const response = await fetch(url, {
+            method: 'POST', credentials: 'same-origin', signal: controller.signal,
+            headers: { 'content-type': 'application/json', 'x-ai-infra-view': '1' },
+            body: JSON.stringify({ cwd: directory, sessionId, inputs }),
+          })
+          const result = await response.json()
+          if (!controller.signal.aborted) setResults(previous => ({ ...previous, [action.id]: result }))
+        } catch (error) {
+          if (!controller.signal.aborted) setResults(previous => ({ ...previous, [action.id]: { error: 'Could not load the module: ' + error.message } }))
+        }
+      }
+      async function refresh(controller) {
+        for (const action of spec.actions.filter(action => action.initial)) {
+          if (controller.signal.aborted) break
+          await execute(action, values[action.id] ?? initialValues(action), controller)
+        }
+      }
+      useEffect(() => {
+        const controller = new AbortController()
+        lifecycle.current = controller
+        setResults({})
+        if (directory && !host) void refresh(controller)
+        return () => controller.abort()
+      }, [directory, sessionId, host])
+      const change = (action, field, value) => setValues(prev => ({ ...prev, [action.id]: { ...prev[action.id], [field]: value } }))
+      if (host) return h('div', { style: { padding: 24 } }, `${spec.title} is available for local workspaces.`)
+      if (!directory) return h('div', { role: 'status', style: { padding: 24 } }, 'Waiting for the project directory…')
+      const pending = Object.values(results).some(result => result.pending)
+      return h('main', { style: { boxSizing: 'border-box', height: '100%', minHeight: 0, overflowY: 'auto', padding: '18px 22px 170px', color: theme.ink, background: theme.panel, isolation: 'isolate' }, 'aria-label': spec.title },
+        h('header', { style: { display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, alignItems: 'start', marginBottom: 18 } },
+          h('div', { style: { minWidth: 0 } }, h('h2', { style: { fontSize: 21, lineHeight: 1.3, margin: 0, fontWeight: 650 } }, spec.title),
+            h('p', { style: { ...muted, margin: '6px 0' } }, spec.description), h('div', { style: { ...muted, overflowWrap: 'anywhere' } }, directory)),
+          h('button', { type: 'button', style: buttonStyle, disabled: pending, onClick: () => void refresh(lifecycle.current) }, pending ? 'Refreshing…' : 'Refresh overview')),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,440px),1fr))', gap: 14 } }, spec.actions.map(action => {
+          const state = results[action.id]
+          return h('section', { key: action.id, style: section },
+            h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', marginBottom: 8 } },
+              h('h3', { style: { fontSize: 14, fontWeight: 620, margin: 0 } }, action.label),
+              !action.fields.length && h('button', { type: 'button', style: buttonStyle, disabled: state?.pending, onClick: () => void execute(action, {}, lifecycle.current) }, state?.pending ? 'Loading…' : action.initial ? 'Refresh' : 'Open')),
+            action.fields.length > 0 && h('form', { onSubmit: event => { event.preventDefault(); void execute(action, values[action.id], lifecycle.current) }, style: { display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: 8 } },
+              action.fields.map(field => h('label', { key: field.name, style: { ...muted, display: 'grid', gap: 4, flex: '1 1 124px' } }, field.label,
+                field.options ? h('select', { style: control, value: values[action.id]?.[field.name] ?? '', onChange: event => change(action, field.name, event.target.value) }, field.options.map(value => h('option', { key: value, value }, value))) : h('input', { style: control, type: 'text', value: values[action.id]?.[field.name] ?? '', placeholder: field.placeholder, onChange: event => change(action, field.name, event.target.value) }))),
+              h('button', { type: 'submit', style: { ...buttonStyle, color: theme.accent }, disabled: state?.pending }, state?.pending ? 'Running…' : 'Run')),
+            h(Result, { state, action }))
+        })))
+    }
+    function apply(ctx) {
+      ctx.slots.inject('conversation.view', () => {
+        const disposers = modules.map(spec => ctx.slots.register({
+          name: 'conversation.view', id: 'ai-infra-' + spec.id, order: spec.order, label: () => spec.title,
+        }, props => h(ModuleView, { ...props, spec })))
+        return () => { for (const dispose of disposers) dispose() }
+      })
+    }
+    return { inject, apply }
+  },
+})

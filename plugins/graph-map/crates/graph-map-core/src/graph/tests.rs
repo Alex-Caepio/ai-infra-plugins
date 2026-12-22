@@ -4032,11 +4032,18 @@ echo "[graphify watch] Rebuilt: 7 nodes, 9 edges, 2 communities"
         let ev = matched_event.expect("incremental_update SSE status event");
         assert_eq!(ev.changed_files, vec!["src/b.rs".to_owned()]);
         assert_eq!(ev.ir_revision, ev.revision);
-        assert!(!ev.full_reload);
+        // A newly resolved reference changes the topology, so a targeted
+        // status/count patch would leave the old map on screen.
+        assert!(ev.full_reload);
+        assert!(ev.dependency_changes.added > 0);
 
         let serialized = serde_json::to_value(&ev).unwrap();
         assert_eq!(serialized["changed_files"], json!(["src/b.rs"]));
         assert_eq!(serialized["ir_revision"], json!(ev.ir_revision));
+        assert!(serialized["dependency_changes"]["sites"].as_array().unwrap().iter().any(|site| {
+            site["change"] == "added" && site["source_file"] == "src/b.rs"
+                && site["target_file"] == "src/a.rs" && site["line"] == 1
+        }));
 
         // Ensure >512 rel_paths do not fall back to full sync_workspace_with_delta.
         let mut batch = Vec::new();

@@ -35,7 +35,7 @@ pub(super) const SMALLEST: f64 = 0.25;
 pub(super) const CAMERA_MIN: f64 = graph_viewport::DEFAULT_MIN_SCALE;
 pub(super) const CAMERA_MAX: f64 = 2.4;
 pub(super) const FOCUS_CAMERA_MAX: f64 = 1.75;
-pub(super) const ZOOM_STEP: f64 = 1.25;
+pub(super) const ZOOM_STEP: f64 = 1.18;
 pub(super) const ENTITY_WIDTH: f64 = 156.0;
 pub(super) const ENTITY_HEIGHT: f64 = 24.0;
 #[derive(Clone, Debug, PartialEq)]

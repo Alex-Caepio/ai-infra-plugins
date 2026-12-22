@@ -250,6 +250,9 @@ pub(in crate::graph_map) fn embedded_unbuilt_note_for_scope(
     }
 }
 pub(in crate::graph_map) async fn load_embedded_surface(surface: MapSurface, quiet: bool) {
+    if dom::get(surface.canvas).is_none() {
+        return;
+    }
     let state = surface_state(surface);
     let scope = surface_scope(surface);
     let poll_key = format!("{}-poll", surface.id_prefix);
@@ -361,6 +364,9 @@ pub(in crate::graph_map) async fn load_embedded_surface(surface: MapSurface, qui
 }
 /// Refreshes the inline Sessions graph `/graph/changes` catalog and toolbar badge.
 pub fn sync_embedded_changes() {
+    if dom::get(SESSION_SURFACE.canvas).is_none() {
+        return;
+    }
     let project = dom::value("project");
     let state = surface_state(SESSION_SURFACE);
     if project.is_empty() {
@@ -375,6 +381,9 @@ pub fn sync_embedded_changes() {
 }
 /// Syncs the inline Sessions dependency map for the active project, fetching `/graph/map` when needed.
 pub fn sync_embedded(force: bool) {
+    if dom::get(SESSION_SURFACE.canvas).is_none() {
+        return;
+    }
     ensure_surface_watch(SESSION_SURFACE);
     let project = dom::value("project");
     let current = surface_state(SESSION_SURFACE);

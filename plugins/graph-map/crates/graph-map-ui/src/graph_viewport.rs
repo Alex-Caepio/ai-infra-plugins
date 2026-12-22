@@ -177,8 +177,8 @@ pub fn zoom_at(
     let world_x = (anchor.0 - cur.tx) / cur.scale;
     let world_y = (anchor.1 - cur.ty) / cur.scale;
     Camera {
-        tx: (anchor.0 - world_x * next).round(),
-        ty: (anchor.1 - world_y * next).round(),
+        tx: anchor.0 - world_x * next,
+        ty: anchor.1 - world_y * next,
         scale: next,
     }
 }
@@ -332,6 +332,48 @@ pub fn center_camera_on(world_point: (f64, f64), viewport: (f64, f64), scale: f6
     }
 }
 
+/// Keeps the same relative region in view when an explicitly different
+/// detail level supplies a newly laid-out plane with different dimensions.
+pub fn rebase_camera_for_plane(
+    cam: Camera,
+    old_plane: (f64, f64),
+    new_plane: (f64, f64),
+    viewport: (f64, f64),
+) -> Camera {
+    rebase_camera_for_plane_at(cam, old_plane, new_plane, viewport, (viewport.0 / 2.0, viewport.1 / 2.0))
+}
+
+/// Keeps the relative world point beneath the zoom cursor stationary when
+/// semantic zoom replaces the graph layout.
+pub fn rebase_camera_for_plane_at(
+    cam: Camera,
+    old_plane: (f64, f64),
+    new_plane: (f64, f64),
+    viewport: (f64, f64),
+    anchor: (f64, f64),
+) -> Camera {
+    if [
+        old_plane.0, old_plane.1, new_plane.0, new_plane.1,
+        viewport.0, viewport.1, cam.scale,
+    ]
+    .iter()
+    .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return cam;
+    }
+    let anchor = (anchor.0.clamp(0.0, viewport.0), anchor.1.clamp(0.0, viewport.1));
+    if !anchor.0.is_finite() || !anchor.1.is_finite() {
+        return cam;
+    }
+    let x = ((anchor.0 - cam.tx) / (cam.scale * old_plane.0)).clamp(0.0, 1.0);
+    let y = ((anchor.1 - cam.ty) / (cam.scale * old_plane.1)).clamp(0.0, 1.0);
+    Camera {
+        tx: (anchor.0 - x * new_plane.0 * cam.scale).round(),
+        ty: (anchor.1 - y * new_plane.1 * cam.scale).round(),
+        scale: cam.scale,
+    }
+}
+
 /// Computes the multiplicative zoom factor for a single DOM `wheel` event.
 /// Returns `None` for zero or non-finite vertical deltas so pure horizontal
 /// trackpad swipes pass through unintercepted.
@@ -345,7 +387,7 @@ pub fn wheel_zoom_factor(delta_y: f64, delta_mode: u32) -> Option<f64> {
         _ => delta_y,
     };
     let clamped = normalized.clamp(-240.0, 240.0);
-    Some((-clamped * 0.0022).exp())
+    Some((-clamped * 0.0016).exp())
 }
 
 /// Formats the inline `style` attribute for a GPU-accelerated `translate3d` plane.
@@ -5595,6 +5637,56 @@ mod tests {
         assert_eq!(clamped_hi.scale, 2.4);
         let clamped_lo = zoom_at(cam, anchor, 0.01, 0.25, 2.4);
         assert_eq!(clamped_lo.scale, 0.25);
+    }
+
+    #[test]
+    fn small_trackpad_deltas_do_not_accumulate_anchor_drift() {
+        let initial = Camera::new(20.37, 40.18, 1.0);
+        let anchor = (321.25, 187.75);
+        let mut cam = initial;
+        for _ in 0..100 {
+            let factor = wheel_zoom_factor(-0.75, 0).unwrap();
+            cam = zoom_at(cam, anchor, cam.scale * factor, 0.25, 2.4);
+        }
+        for _ in 0..100 {
+            let factor = wheel_zoom_factor(0.75, 0).unwrap();
+            cam = zoom_at(cam, anchor, cam.scale * factor, 0.25, 2.4);
+        }
+        assert!((cam.scale - initial.scale).abs() < 1e-9);
+        assert!((cam.tx - initial.tx).abs() < 1e-8);
+        assert!((cam.ty - initial.ty).abs() < 1e-8);
+    }
+
+    #[test]
+    fn changing_detail_preserves_scale_and_relative_viewport_center() {
+        let cam = Camera::new(378.0, 192.0, 0.644);
+        let old = (708.0, 206.0);
+        let new = (2548.0, 360.0);
+        let viewport = (1194.0, 490.0);
+        let rebased = rebase_camera_for_plane(cam, old, new, viewport);
+        assert_eq!(rebased.scale, cam.scale);
+        for (center, old_pan, new_pan, old_size, new_size) in [
+            (viewport.0 / 2.0, cam.tx, rebased.tx, old.0, new.0),
+            (viewport.1 / 2.0, cam.ty, rebased.ty, old.1, new.1),
+        ] {
+            let before = (center - old_pan) / (cam.scale * old_size);
+            let after = (center - new_pan) / (cam.scale * new_size);
+            assert!((before - after).abs() < 0.005);
+        }
+    }
+
+    #[test]
+    fn changing_detail_preserves_the_relative_point_under_the_cursor() {
+        let camera = Camera::new(25.0, 40.0, 0.8);
+        let old = (1000.0, 600.0);
+        let new = (1800.0, 900.0);
+        let anchor = (300.0, 180.0);
+        let rebased = rebase_camera_for_plane_at(camera, old, new, (1000.0, 600.0), anchor);
+        assert_eq!(rebased.scale, camera.scale);
+        let before = ((anchor.0 - camera.tx) / (camera.scale * old.0), (anchor.1 - camera.ty) / (camera.scale * old.1));
+        let after = ((anchor.0 - rebased.tx) / (rebased.scale * new.0), (anchor.1 - rebased.ty) / (rebased.scale * new.1));
+        assert!((before.0 - after.0).abs() < 0.002);
+        assert!((before.1 - after.1).abs() < 0.002);
     }
 
     #[test]

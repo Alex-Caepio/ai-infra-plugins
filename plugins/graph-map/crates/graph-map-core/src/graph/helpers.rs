@@ -289,6 +289,53 @@ pub(super) const WORKSPACE_PRINT_IGNORED: &[&str] = &[
     ".vscode",
 ];
 
+/// Generated language-server and compiler caches do not change the source graph.
+const SEMANTIC_CACHE_DIRS: &[&str] = &[
+    ".gradle",
+    ".bloop",
+    ".metals",
+    ".scala-build",
+    ".bsp",
+    ".build",
+    ".ruby-lsp",
+    ".jdtls",
+    ".kotlin",
+    ".phpactor",
+    "obj",
+];
+
+fn semantic_cache_path(path: &str) -> bool {
+    Path::new(path).components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| SEMANTIC_CACHE_DIRS.contains(&name))
+    })
+}
+
+/// Git's porcelain format includes an additional NUL-delimited path for renames.
+/// Keep all tracked changes and rename paths, suppress only untracked generated caches.
+fn without_untracked_semantic_caches(status: &[u8], prefix: &str) -> Vec<u8> {
+    let mut filtered = Vec::new();
+    let mut rename_source = false;
+    for record in status.split_inclusive(|byte| *byte == 0) {
+        let entry = record.strip_suffix(&[0]).unwrap_or(record);
+        let ignore = !rename_source
+            && entry.starts_with(b"?? ")
+            && std::str::from_utf8(&entry[3..])
+                .ok()
+                .is_some_and(|path| semantic_cache_path(path.strip_prefix(prefix).unwrap_or(path)));
+        if !ignore {
+            filtered.extend_from_slice(record);
+        }
+        rename_source = !rename_source
+            && entry
+                .get(..2)
+                .is_some_and(|status| status.iter().any(|byte| matches!(byte, b'R' | b'C')));
+    }
+    filtered
+}
+
 pub(super) fn workspace_print(root: &Path) -> Option<Print> {
     if !root.is_dir() {
         return None;
@@ -307,7 +354,9 @@ pub(super) fn workspace_print(root: &Path) -> Option<Print> {
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy().into_owned();
-                if WORKSPACE_PRINT_IGNORED.contains(&name_str.as_str()) {
+                if WORKSPACE_PRINT_IGNORED.contains(&name_str.as_str())
+                    || SEMANTIC_CACHE_DIRS.contains(&name_str.as_str())
+                {
                     return None;
                 }
                 Some((name_str, entry.path()))
@@ -354,6 +403,36 @@ pub(super) fn workspace_print(root: &Path) -> Option<Print> {
         hash: util::sha(&identity),
         commit: None,
     })
+}
+
+#[cfg(test)]
+mod semantic_cache_tests {
+    use super::*;
+
+    #[test]
+    fn generated_language_server_caches_do_not_make_a_workspace_stale() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.rb"), "def run; end").unwrap();
+        let before = workspace_print(root.path()).unwrap();
+        for directory in [".ruby-lsp", ".metals", ".scala-build", ".build"] {
+            let path = root.path().join(directory);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("cache"), "generated").unwrap();
+        }
+        assert_eq!(before, workspace_print(root.path()).unwrap());
+        std::fs::write(root.path().join("app.rb"), "def run; 1; end").unwrap();
+        assert_ne!(before, workspace_print(root.path()).unwrap());
+    }
+
+    #[test]
+    fn git_print_keeps_tracked_changes_and_rename_paths() {
+        let status = b"?? sub/.metals/\0?? sub/app.scala\0 M sub/.bsp/tracked.json\0R  sub/revised.scala\0?? old.scala\0";
+        let filtered = without_untracked_semantic_caches(status, "sub/");
+        assert_eq!(
+            filtered,
+            b"?? sub/app.scala\0 M sub/.bsp/tracked.json\0R  sub/revised.scala\0?? old.scala\0"
+        );
+    }
 }
 
 /// Nanosecond filesystem timestamp racy-window guard matching repo-wide `RACY_NS`.
@@ -611,7 +690,12 @@ fn collect_git_stat_snapshot(
                 continue;
             }
             if meta.is_dir() {
-                if entry.file_name() == ".git" {
+                if entry.file_name() == ".git"
+                    || entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| SEMANTIC_CACHE_DIRS.contains(&name))
+                {
                     continue;
                 }
                 dir_stack.push(path);
@@ -706,9 +790,10 @@ pub(super) fn print_with_now(root: &Path, now_ns: i128) -> Option<Print> {
     }
     let mut identity = commit.clone().unwrap_or_default().into_bytes();
     identity.push(0);
-    identity.extend_from_slice(&status.stdout);
+    let relevant_status = without_untracked_semantic_caches(&status.stdout, &prefix);
+    identity.extend_from_slice(&relevant_status);
     let mut status_paths = Vec::new();
-    for entry in status.stdout.split(|byte| *byte == 0) {
+    for entry in relevant_status.split(|byte| *byte == 0) {
         let Some(path) = entry.get(3..).and_then(|raw| std::str::from_utf8(raw).ok()) else {
             continue;
         };
