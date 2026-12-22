@@ -191,7 +191,7 @@ export function mountRequestFlow({ container, get, request, openSource }) {
     scopeLabel.textContent = !liveMode && scope ? 'Scope · ' + scope : ''
     allProject.hidden = liveMode || !scope
   }
-  function switchMode(value, force = false) {
+  function switchMode(value, force = false, traceId) {
     if (pane.hidden || !force && liveMode === value) return
     listRequest?.abort(); traceRequest?.abort(); clearTimeout(refreshTimer); runtime.close()
     liveMode = value
@@ -202,7 +202,7 @@ export function mountRequestFlow({ container, get, request, openSource }) {
     responseKey.textContent = value ? 'Completion / response' : 'Possible response'
     dbOnly.checked = false
     setScopeLabel(); clearGraph()
-    if (value) runtime.open()
+    if (value) runtime.open(traceId)
     else updateList(0)
   }
   function showRuntime(result) {
@@ -244,7 +244,7 @@ export function mountRequestFlow({ container, get, request, openSource }) {
     search.value = filter.q ?? ''
     requestId = ''
     fitOnTrace = true
-    switchMode(filter.scope || filter.q ? false : liveMode, true)
+    switchMode(filter.traceId ? true : filter.scope || filter.q ? false : liveMode, true, filter.traceId)
     if (!liveMode) search.focus()
   }
   function close() {

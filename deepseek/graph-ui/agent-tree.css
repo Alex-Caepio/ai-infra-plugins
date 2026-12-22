@@ -1,0 +1,18 @@
+.agent-tree { display: grid; min-width: 0; gap: 8px; }
+.agent-tree ol { list-style: none; margin: 0; padding: 0; min-width: 0; }
+.agent-tree > ol { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; max-height: max(300px, 48vh); overflow: auto; }
+.agent-tree li { position: relative; display: grid; gap: 5px; padding: 10px 0; }
+.agent-tree li + li { border-top: 1px solid var(--line); }
+.agent-tree li > ol { margin-left: 6px; border-left: 1px solid var(--line); padding-left: 15px; }
+.agent-tree li li::before { content: ''; position: absolute; top: 20px; left: -15px; width: 10px; height: 1px; background: var(--line); }
+.agent-tree-run { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(50px, 2fr) 65px 76px; gap: 8px; align-items: center; }
+.agent-tree-run .agent-track span { background: var(--purple); }
+.agent-tree .agent-badge { white-space: nowrap; }
+.agent-tree-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agent-tree summary { cursor: pointer; color: var(--ink-2); padding: 4px; font-size: 12px; }
+.agent-tree summary > * { margin-left: 8px; }
+.agent-tree-steps { border-radius: 6px; padding: 6px 10px; background: var(--soft); }
+.agent-tree-steps > div { display: grid; grid-template-columns: minmax(0, 1fr) 65px 76px; align-items: center; gap: 8px; padding: 3px 0; }
+@media (max-width: 700px) {
+  .agent-tree-run, .agent-tree-steps > div { grid-template-columns: minmax(0, 1fr) max-content max-content; }
+}

@@ -62,6 +62,11 @@ test('Live receiver joins exported spans, preserves measured timing, filters dat
   flow = await registry.flow('one', traceId)
   assert.equal(flow.trace.span_count, 3)
   assert.equal(flow.trace.duration_ms, 20)
+  const task = { steps: [{ files: ['backend/handler.js'] }], startedAt: Number(now / 1000000n), endedAt: Number(now / 1000000n) + 10 }
+  assert.deepEqual(registry.related('one', task), [{ traceId, path: 'backend/handler.js', line: 2, durationMs: 20 }])
+  assert.deepEqual(registry.related('two', task), [])
+  assert.deepEqual(registry.related('one', { ...task, startedAt: task.startedAt + 3 }), [])
+  assert.deepEqual(registry.related('one', { ...task, steps: [] }), [])
   assert.equal(flow.trace.missing_parents, 0)
   assert.deepEqual(flow.nodes.map(node => [node.kind, node.runtime.offset_ms, node.runtime.duration_ms]), [
     ['frontend', 0, 20], ['backend', 2, 13], ['database', 5, 7],
@@ -111,6 +116,39 @@ function fixed(number, value) {
   return Buffer.concat([v(number * 8 + 1), bytes])
 }
 function keyValue(key, value) { return Buffer.concat([field(1, key), field(2, value)]) }
+test('links binary OTLP spans with W3C IDs and drops unconfirmed carriers on capture restart', async t => {
+  const registry = createRuntimeTraceRegistry()
+  t.after(() => registry.dispose())
+  const scope = { sessionId: 'session', turnSeq: 1, startedAt: Date.now(), callId: 'tests', runner: 'pytest' }
+  const step = { id: 'tool:3', name: 'bash', callId: scope.callId, testRunner: scope.runner }
+  const report = { projectId: 'project', ...scope, steps: [step] }
+  await registry.start('project', '/repo')
+  const stale = registry.beginTest('project', scope)
+  await registry.stop('project')
+  const { connection } = await registry.start('project', '/repo')
+  const fresh = registry.beginTest('project', scope)
+  for (const carrier of [stale, fresh]) {
+    const [, id, parent] = carrier.traceparent.split('-')
+    const start = BigInt(Date.now()) * 1000000n
+    const span = Buffer.concat([
+      field(1, Buffer.from(id, 'hex')), field(2, Buffer.from(backendId, 'hex')), field(4, Buffer.from(parent, 'hex')),
+      field(5, 'GET /orders'), integer(6, 2), fixed(7, start), fixed(8, start + 4500000n),
+    ])
+    const response = await fetch(connection.endpoint, {
+      method: 'POST', headers: { 'content-type': 'application/x-protobuf', [connection.header]: connection.token },
+      body: field(1, field(2, field(2, span))),
+    })
+    assert.equal(response.status, 200)
+    await response.arrayBuffer()
+  }
+  registry.finishTest('project', scope, Date.now(), 'ok')
+  const links = registry.exact('project', report)
+  assert.equal(links.length, 1)
+  assert.equal(links[0].traceId, fresh.traceparent.split('-')[1])
+  assert.equal(links[0].parentSpanId, fresh.traceparent.split('-')[2])
+  assert.equal(links[0].spanId, backendId)
+})
+
 test('Receives OTLP HTTP protobuf and reports rejection without exposing body data', async t => {
   const root = await mkdtemp(join(tmpdir(), 'graph-otlp-')), registry = createRuntimeTraceRegistry()
   t.after(async () => { await registry.dispose(); await rm(root, { recursive: true, force: true }) })

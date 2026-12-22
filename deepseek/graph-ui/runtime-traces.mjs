@@ -10,6 +10,7 @@ const MAX_BATCH = 1000
 const MAX_TRACES = 120
 const MAX_SPANS = 6000
 const MAX_TRACE_SPANS = 500
+const MAX_PENDING_TESTS = MAX_TRACES * 2
 const MAX_PROJECTS = 8
 const TTL = 30 * 60 * 1000
 const HEADER = 'x-graph-map-token'
@@ -178,11 +179,18 @@ function traceSummary(trace) {
     errors: spans.filter(span => span.status === 'ERROR').length }
 }
 
+function sameTest(test, task, callId, runner) {
+  return test.sessionId === task.sessionId && test.turnSeq === task.turnSeq && test.startedAt === task.startedAt &&
+    test.callId === callId && test.runner === runner
+}
+
 class TraceStore {
   traces = new Map()
+  pendingTests = new Map()
   revision = 0
   spanCount = 0
   listCache = { revision: -1, traces: [] }
+  constructor(onCorrelated) { this.onCorrelated = onCorrelated }
   remove(id) {
     const trace = this.traces.get(id)
     if (!trace) return
@@ -190,27 +198,80 @@ class TraceStore {
     this.traces.delete(id); this.revision++
   }
   prune(now = Date.now()) {
+    for (const [id, test] of this.pendingTests) {
+      if (now - test.issued <= TTL && this.pendingTests.size <= MAX_PENDING_TESTS) break
+      this.pendingTests.delete(id)
+    }
     for (const [id, trace] of this.traces) if (now - trace.updated > TTL) this.remove(id)
     while (this.traces.size > MAX_TRACES || this.spanCount > MAX_SPANS) this.remove(this.traces.keys().next().value)
+  }
+  issue(scope) {
+    const issued = Date.now()
+    const traceId = randomBytes(16).toString('hex'), parent = randomBytes(8).toString('hex')
+    this.pendingTests.set(traceId, { ...scope, parent, issued })
+    this.prune(issued)
+    return '00-' + traceId + '-' + parent + '-01'
+  }
+  finish(scope, at, status) {
+    this.prune()
+    for (const [traceId, test] of this.pendingTests) {
+      if (!sameTest(test, scope, scope.callId, scope.runner) || test.at != null || !Number.isSafeInteger(at) || at < test.issued) continue
+      test.at = at
+      test.status = status === 'ok' ? 'OK' : ['error', 'cancelled'].includes(status) ? 'ERROR' : 'UNSET'
+      this.attachTest(this.traces.get(traceId), test)
+    }
+    this.prune()
+  }
+  // The tool may finish before a batched OTLP export arrives, or vice versa.
+  // Only materialize its measured interval once both sides attest the link.
+  attachTest(trace, test) {
+    if (!trace || !test?.at || trace.spans.size >= MAX_TRACE_SPANS || trace.spans.has(test.parent)) return
+    const child = [...trace.spans.values()].find(span => span.parent === test.parent)
+    if (!child) return
+    this.pendingTests.delete(trace.id)
+    trace.test = { ...test, child: child.spanId }
+    trace.spans.set(test.parent, {
+      traceId: trace.id, spanId: test.parent, parent: null,
+      start: String(BigInt(test.issued) * 1000000n), end: String(BigInt(test.at) * 1000000n),
+      name: test.runner + ' test', kind: 'INTERNAL', status: test.status, service: 'DeepSeek Harness',
+      component: 'frontend', file: null, line: null, metadata: { 'graphmap.instrumentation': 'shell-test' },
+      data: { request: {}, response: {} },
+    })
+    this.spanCount++; trace.revision++; this.revision++
+    // Removing the pending context above makes this a one-shot transition.
+    // Notify after the batch, without holding up either the export or the test.
+    if (this.onCorrelated) {
+      const { sessionId, turnSeq, startedAt, callId } = test
+      void Promise.resolve().then(() => this.onCorrelated({ sessionId, turnSeq, startedAt, callId, traceId: trace.id }))
+        .catch(() => { /* An observer failure cannot invalidate accepted telemetry. */ })
+    }
   }
   ingest(spans) {
     let rejected = 0
     const now = Date.now()
+    this.prune(now)
     for (const span of spans) {
       let trace = this.traces.get(span.traceId)
+      const test = this.pendingTests.get(span.traceId)
+      // The receiver cannot replace a locally issued parent or re-parent a
+      // confirmed child by sending a later batch with the same span identity.
+      if (span.spanId === (test ?? trace?.test)?.parent ||
+          span.spanId === trace?.test?.child && span.parent !== trace.test.parent) { rejected++; continue }
       if (!trace) {
         trace = { id: span.traceId, spans: new Map(), revision: 0, updated: now, truncated: false }
         this.traces.set(span.traceId, trace)
       }
       const previous = trace.spans.get(span.spanId)
       if (previous && JSON.stringify(previous) === JSON.stringify(span)) continue
-      if (!previous && trace.spans.size >= MAX_TRACE_SPANS) {
+      // Reserve a slot for a pending test interval if a large batch arrives first.
+      if (!previous && trace.spans.size >= MAX_TRACE_SPANS - (test ? 1 : 0)) {
         rejected++
         if (!trace.truncated) { trace.truncated = true; trace.revision++; this.revision++ }
         continue
       }
       if (!previous) this.spanCount++
       trace.spans.set(span.spanId, span); trace.updated = now; trace.revision++; this.revision++
+      if (span.parent === test?.parent) this.attachTest(trace, test)
       // LRU by last new span, so a recently updated trace survives eviction.
       this.traces.delete(trace.id); this.traces.set(trace.id, trace)
     }
@@ -371,7 +432,7 @@ async function runtimeFlow(trace, root) {
     nodes, edges, start: nodes[0]?.id, truncated: summary.truncated, total: edges.length }
 }
 
-export function createRuntimeTraceRegistry() {
+export function createRuntimeTraceRegistry({ onCorrelated } = {}) {
   const captures = new Map()
   let operations = Promise.resolve(), disposed = false
   const serialize = operation => {
@@ -390,6 +451,55 @@ export function createRuntimeTraceRegistry() {
   }
   return {
     status,
+    beginTest(id, scope, workdir) {
+      const capture = captures.get(id)
+      if (!capture?.server || disposed) return
+      if (workdir) {
+        const path = relative(capture.root, resolve(capture.root, workdir))
+        if (path === '..' || path.startsWith('..' + sep) || isAbsolute(path)) return
+      }
+      const origins = capture.origins.filter(origin => ['localhost', '127.0.0.1', '[::1]'].includes(new URL(origin).hostname))
+      return { traceparent: capture.store.issue(scope), origins }
+    },
+    finishTest(id, scope, at, status) { captures.get(id)?.store.finish(scope, at, status) },
+    exact(id, report) {
+      const store = captures.get(id)?.store
+      if (!store || id !== report.projectId) return []
+      const calls = new Map()
+      for (const step of report.steps) {
+        if (step.callId) calls.set(step.callId, calls.has(step.callId) ? null : step)
+      }
+      const links = []
+      for (const trace of store.list()) {
+        const test = store.traces.get(trace.id).test
+        if (!test) continue
+        const step = calls.get(test.callId)
+        if (step?.name !== 'bash' || !sameTest(test, report, step.callId, step.testRunner)) continue
+        links.push({ stepId: step.id, callId: step.callId, traceId: trace.id, spanId: test.child,
+          parentSpanId: test.parent, durationMs: trace.duration_ms, errors: trace.errors, spanCount: trace.span_count })
+      }
+      return links
+    },
+    // Same project, source file and time window are navigation hints only.
+    // Do not export span contents or treat this overlap as a causal edge.
+    related(id, { steps, startedAt, endedAt }) {
+      const store = captures.get(id)?.store
+      if (!store) return []
+      const paths = new Set(steps.flatMap(step => step.files ?? []))
+      if (!paths.size) return []
+      const matches = [], until = endedAt ?? Date.now()
+      for (const trace of store.list()) {
+        if (store.traces.get(trace.id).test || store.pendingTests.has(trace.id)) continue
+        for (const span of store.traces.get(trace.id).spans.values()) {
+          if (!paths.has(span.file)) continue
+          const at = Number(BigInt(span.start) / 1000000n)
+          if (at < startedAt || at > until) continue
+          matches.push({ traceId: trace.id, path: span.file, line: span.line, durationMs: trace.duration_ms })
+          break
+        }
+      }
+      return matches
+    },
     start(id, root, options = {}) {
       return serialize(async () => {
         if (disposed) throw new Error('Trace receiver is closed')
@@ -402,7 +512,10 @@ export function createRuntimeTraceRegistry() {
           if (!inactive) throw new Error('Stop another project capture before starting this one.')
           captures.delete(inactive[0])
         }
-        capture ??= { root, store: new TraceStore() }
+        capture ??= { root, store: new TraceStore(onCorrelated && (event => {
+          if (!disposed) return onCorrelated({ projectId: id, root, ...event })
+        })) }
+        capture.store.pendingTests.clear()
         Object.assign(capture, { fields, origin, origins, token: randomBytes(32).toString('hex') })
         const server = receiver(capture)
         await new Promise((resolveListen, rejectListen) => {

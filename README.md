@@ -47,6 +47,8 @@ AI_INFRA_ROOT="$PWD" dsh web
 
 For individual modules, select one or more with `--plugin` in a profile without the suite. All six together expose 79 MCP tools and 52 skills. See the [DeepSeek guide](./deepseek/README.md) for setup without a global CLI, removal, workspace scope and offline verification.
 
+Open **Graph Map → Agent trace & evals** to inspect the subagent tree, follow test calls into OpenTelemetry traces, and compare versioned evaluation snapshots. The [Graph Map guide](./deepseek/AGENT-TRACING-AND-EVALS.md) shows how to define scenarios, repeat them in disposable clones, and review automatic checks alongside human verdicts.
+
 The Web UI registers conversation tabs for all six subsystems beside Chat and Trajectory. Graph Map includes its existing interactive WASM explorer. System Orchestration, Context Graph, Skill Foundry, Agent Guardrails and SkillCache provide project-scoped dashboards backed by their respective MCP engines.
 
 ## Google Antigravity Extensions (`antigravity/`)

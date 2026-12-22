@@ -8,6 +8,13 @@ import { pipeline } from 'node:stream/promises'
 import { explainWithModel } from './explanation.mjs'
 import { architectureEvidence, readProjectSource } from './workbench-host.mjs'
 import { createTrajectoryJournal, locateTrajectoryCall, readTrajectoryActions, validCall, validSessionId } from './trajectory.mjs'
+import { createAgentTree } from './agent-tree.mjs'
+import { createAgentCorrelation } from './agent-correlation.mjs'
+import { captureScenarios, evaluateScenarios, aggregateScenarios } from './agent-scenarios.mjs'
+import { solutionQuality, snapshotOf } from './agent-quality.mjs'
+import { moduleSignals, normalizeSignal } from './agent-signals.mjs'
+import { readAgentSteps } from './agent-steps.mjs'
+import { agentReport, inWorkspace, toolOutcome } from './agent-report.mjs'
 import { associateTrajectory, findTrajectorySteps, preferredTrajectoryStep } from './trajectory-replay.js'
 import { loadReplayBatches } from './task-replay.js'
 import { queryCodeIndex } from './code-index.mjs'
@@ -35,6 +42,11 @@ const ASSETS = new Map([
   ['/code-inspector.css', ['code-inspector.css', 'text/css; charset=utf-8']],
   ['/graph-export.js', ['graph-export.js', 'text/javascript; charset=utf-8']],
   ['/live-graph.js', ['live-graph.js', 'text/javascript; charset=utf-8']],
+  ['/agent-evaluations.js', ['agent-evaluations.js', 'text/javascript; charset=utf-8']],
+  ['/agent-tree.js', ['agent-tree.js', 'text/javascript; charset=utf-8']],
+  ['/agent-tree.css', ['agent-tree.css', 'text/css; charset=utf-8']],
+  ['/agent-trace.js', ['agent-trace.js', 'text/javascript; charset=utf-8']],
+  ['/agent-trace.css', ['agent-trace.css', 'text/css; charset=utf-8']],
   ['/task-history.js', ['task-history.js', 'text/javascript; charset=utf-8']],
   ['/task-replay.js', ['task-replay.js', 'text/javascript; charset=utf-8']],
   ['/replay-motion.js', ['replay-motion.js', 'text/javascript; charset=utf-8']],
@@ -49,8 +61,8 @@ const ASSETS = new Map([
   ['/assets/graph_map_ui.js', ['assets/graph_map_ui.js', 'text/javascript; charset=utf-8']],
   ['/assets/graph_map_ui_bg.wasm', ['assets/graph_map_ui_bg.wasm', 'application/wasm']],
 ])
-const GRAPH_READ = new Set(['', '/map', '/find', '/changes', '/file-impact', '/pulls', '/commits', '/branches', '/memory-links', '/runs', '/run-event', '/source', '/code', '/dependency-history', '/task', '/tasks', '/task-actions', '/live-events', '/runtime-traces', '/runtime-setup'])
-const GRAPH_WRITE = new Set(['', '/memory-links/batch', '/explain', '/analyze', '/task-comparison', '/runtime-traces', '/runtime-setup'])
+const GRAPH_READ = new Set(['', '/map', '/find', '/changes', '/file-impact', '/pulls', '/commits', '/branches', '/memory-links', '/runs', '/run-event', '/source', '/code', '/dependency-history', '/task', '/tasks', '/task-actions', '/agent-report', '/agent-snapshot', '/live-events', '/runtime-traces', '/runtime-setup'])
+const GRAPH_WRITE = new Set(['', '/memory-links/batch', '/explain', '/analyze', '/task-comparison', '/agent-review', '/agent-prune', '/runtime-traces', '/runtime-setup'])
 const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 const MAX_BODY_BYTES = 1024 * 1024
 
@@ -304,7 +316,14 @@ async function projectBootstrap(origin, { root, id }, signal) {
 
 export function mountGraphView(ctx, { binary, assets }) {
   const backend = createGraphBackend(binary)
-  const runtimeTraces = createRuntimeTraceRegistry()
+  const runtimeTraces = createRuntimeTraceRegistry({
+    onCorrelated({ projectId, root, sessionId, turnSeq }) {
+      if (lifetime.signal.aborted) return
+      publishLive(sessionId, { kind: 'test-trace', turn: turnSeq })
+      // A queued OTLP export can arrive after the turn's last checkpoint.
+      refreshFinal({ project: { id: projectId, root }, sessionId, turnSeq })
+    },
+  })
   const telemetryLauncher = createTelemetryLauncher()
   const lifetime = new AbortController()
   const analyze = createAnalysisQueue(lifetime.signal)
@@ -313,13 +332,39 @@ export function mountGraphView(ctx, { binary, assets }) {
   // Scoped, metadata-only signals complement the native dependency SSE. The
   // durable task/action APIs remain authoritative after reconnects.
   const liveSubscribers = new Map(), liveActivity = new Map()
+  const activeProjects = new Map(), captures = new Map(), finalizing = new Set(), retained = new Map()
+  const tree = createAgentTree(ctx, { journal,
+    projectFor: id => ({ turnSeq: liveActivity.get(id)?.seq, project: activeProjects.get(id) }),
+    changed: id => publishLive(id, { kind: 'agent-step' }),
+    settled: refreshFinal,
+  })
+  const correlation = createAgentCorrelation(ctx, { runtimeTraces, taskFor(sessionId) {
+    const active = liveActivity.get(sessionId)
+    if (active?.projectId) return { projectId: active.projectId, turnSeq: active.seq, startedAt: active.startedAt }
+  } })
+  const refreshes = new Map()
+  function refreshFinal({ project, sessionId, turnSeq }) {
+    if (lifetime.signal.aborted || liveActivity.get(sessionId)?.seq === turnSeq) return
+    const key = [project.id, sessionId, turnSeq].join(':')
+    const existing = refreshes.get(key)
+    if (existing) { existing.dirty = true; return }
+    const job = { dirty: true }
+    refreshes.set(key, job)
+    const done = (async () => {
+      while (job.dirty && !lifetime.signal.aborted) {
+        job.dirty = false
+        await reportFor(project, sessionId, sessionId, turnSeq, lifetime.signal)
+      }
+    })().catch(logCheckpoint).finally(() => { refreshes.delete(key); finalizing.delete(done) })
+    finalizing.add(done)
+  }
   function publishLive(sessionId, event) {
     for (const send of liveSubscribers.get(sessionId) ?? []) { try { send(event) } catch { /* A disconnected browser must never interrupt an agent event. */ } }
   }
   function recordActivity(sessionId, event) {
     const data = event.data ?? {}
     if (event.type === 'turn/start') {
-      liveActivity.set(sessionId, { turn: data.turn, calls: new Map(), latest: null })
+      liveActivity.set(sessionId, { turn: data.turn, seq: event.seq, startedAt: event.time, evidence: [], calls: new Map(), latest: null })
       publishLive(sessionId, { kind: 'turn-start', activity: null }); return
     }
     if (event.type === 'turn/end') {
@@ -329,6 +374,9 @@ export function mountGraphView(ctx, { binary, assets }) {
     if (event.type === 'workspace-root/change') {
       liveActivity.delete(sessionId)
       publishLive(sessionId, { kind: 'workspace-changed' }); return
+    }
+    if (['step/start', 'assistant/message', 'llm/retry-started', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'].includes(event.type)) {
+      publishLive(sessionId, { kind: 'agent-step' }); return
     }
     if (event.type !== 'tool/call' && event.type !== 'tool/result') return
     const callId = event.type === 'tool/call' ? data.callId : data.message?.source?.callId
@@ -383,7 +431,12 @@ export function mountGraphView(ctx, { binary, assets }) {
     const recorded = await recordedTasks(origin, project.id, signal)
     const turns = await conversationTasks(ctx, sessionId, project.root, signal)
     const tasks = new Map(turns.map(task => [`${task.session_id}:${task.turn_seq}`, { ...task, captured: false }]))
-    for (const task of recorded) tasks.set(`${task.session_id}:${task.turn_seq}`, { ...task, captured: true })
+    for (const task of recorded) {
+      const key = `${task.session_id}:${task.turn_seq}`
+      // The stop checkpoint can precede the terminal outcome or a continuation.
+      const current = tasks.get(key)
+      tasks.set(key, { ...task, ...(current && { status: current.status, ended_at: current.ended_at }), captured: true })
+    }
     return [...tasks.values()].sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
   }
   async function taskTrajectory(project, task, signal) {
@@ -397,6 +450,99 @@ export function mountGraphView(ctx, { binary, assets }) {
     }
     return { actions, observations, trajectoryAvailable }
   }
+  async function loadTaskGraph(origin, project, csrf, task, signal) {
+    const graph = `${origin}/api/projects/${project.id}/graph`
+    const response = await fetch(`${graph}/task-comparison`, { method: 'POST', signal,
+      headers: { 'content-type': 'application/json', 'x-harness-token': csrf }, body: JSON.stringify({ ...task, prompt: '' }) })
+    if (!response.ok) throw new Error(`Task comparison returned HTTP ${response.status}`)
+    const comparison = await response.json()
+    if (!comparison.available || comparison.from_id === comparison.through_id) return { comparison, batches: [] }
+    const batches = await loadReplayBatches(async cursor => {
+      const query = new URLSearchParams({ after_id: comparison.from_id, through_id: comparison.through_id, limit: 100 })
+      if (cursor !== null) query.set('before', cursor)
+      const page = await fetch(`${graph}/dependency-history?${query}`, { signal })
+      if (!page.ok) throw new Error(`Dependency history returned HTTP ${page.status}`)
+      return page.json()
+    }, signal)
+    return { comparison, batches }
+  }
+
+  // The host resolves identity, scope and checkpoints. Neither the browser
+  // nor another module supplies prompts, file paths or snapshots for grading.
+  async function reportFor(project, sessionId, taskSession, turnSeq, signal, knownTask, finishedTrace) {
+    const active = liveActivity.get(taskSession)
+    const verified = sessionId === taskSession && active?.seq === turnSeq && (await activeProjects.get(sessionId))?.id === project.id
+    let task, graph = {}
+    if (verified) {
+      task = { session_id: taskSession, turn_number: active.turn, turn_seq: turnSeq,
+        started_at: new Date(active.startedAt).toISOString(), status: 'running' }
+    } else {
+      const origin = await backend.start(project.root)
+      const { csrf } = await projectBootstrap(origin, project, signal)
+      task = knownTask ?? (await projectTasks(origin, project, sessionId, signal)).find(row => row.session_id === taskSession && row.turn_seq === turnSeq)
+      if (!task) return null
+      if (task.ended_at) {
+        try { graph = await loadTaskGraph(origin, project, csrf, task, signal) }
+        catch { signal.throwIfAborted() } // The session trace works even with an unavailable index.
+      }
+    }
+    const trace = finishedTrace?.turnStatus && finishedTrace.startedAt === Date.parse(task.started_at)
+      ? finishedTrace : await readAgentSteps(ctx, task, project.root, signal, verified)
+    signal.throwIfAborted()
+    if (!verified) await Promise.allSettled([...pendingObservations])
+    await captures.get(taskKey(taskSession, task.turn_number))
+    const records = verified ? active.evidence : await journal.read(project.id, task, Date.now(), signal, { includeOutcomes: true })
+    const [capture, prior, execution] = await Promise.all([
+      journal.captured(project.id, task), verified ? null : journal.latest(project.id, task),
+      tree.read(project, task, signal, trace.steps),
+    ])
+    signal.throwIfAborted()
+    const report = agentReport({ projectId: project.id, task, trace, records, ...graph, tree: execution })
+    report.tree = execution
+    report.scenarios = evaluateScenarios({ report, comparison: graph.comparison, capture, promptHash: trace.promptHash })
+    if (capture?.error) report.scenarioError = capture.error
+    report.scenarioCount = capture?.scenarios?.length ?? 0
+    report.quality = solutionQuality(report)
+    const exact = new Map()
+    for (const link of prior?.exactTraces ?? []) exact.set(link.traceId, { ...link, archived: true })
+    for (const link of runtimeTraces.exact(project.id, report)) exact.set(link.traceId, link)
+    report.exactTraces = [...exact.values()]
+    report.relatedTraces = runtimeTraces.related(project.id, report).filter(link => !exact.has(link.traceId))
+    if (report.endedAt != null && !report.running && task.status !== 'stopping' && !execution.running) {
+      report.snapshot = await journal.snapshot(project.id, task, snapshotOf(report, graph.comparison))
+      report.history = await journal.history(project.id, task)
+    }
+    report.aggregate = aggregateScenarios(await journal.comparable(project.id, report.scenarios))
+    return report
+  }
+  // The trusted plugin supplies a bounded fact. The task identity, timestamp
+  // and project always come from the live host, including for policy hooks.
+  function recordSignal({ sessionId, callId, root, signal }, fromHook = true) {
+    const active = liveActivity.get(sessionId), fact = normalizeSignal(signal)
+    if (!fact || !Number.isSafeInteger(active?.seq) || !validCall(callId) ||
+        fromHook && (!active.calls.has(callId) || typeof root !== 'string') || lifetime.signal.aborted) return false
+    const entry = { kind: 'signal', sessionId, turnSeq: active.seq, callId, at: Date.now(), signal: fact }
+    const pending = Promise.resolve(activeProjects.get(sessionId)).then(async project => {
+      if (!project?.root || fromHook && project.root !== root) return
+      active.evidence.push(entry)
+      await journal.append(project.id, entry)
+      publishLive(sessionId, { kind: 'agent-step' })
+    }).catch(() => { if (!lifetime.signal.aborted) ctx.logger.warn('Graph Map could not save a module observation.') })
+    pendingObservations.add(pending)
+    void pending.finally(() => pendingObservations.delete(pending))
+    return true
+  }
+  ctx.provide?.('aiInfraGraphMap', {
+    recordSignal: data => recordSignal(data),
+    async report({ projectId, sessionId, turnSeq }, signal = lifetime.signal) {
+      if (!validSessionId(sessionId) || !Number.isSafeInteger(turnSeq) || turnSeq < 0) return null
+      const control = AbortSignal.any([signal, lifetime.signal])
+      const project = await sessionProject(ctx, sessionId, assets, control)
+      if (!project.root || projectId !== project.id) return null
+      return reportFor(project, sessionId, sessionId, turnSeq, control)
+    },
+  })
+
   async function replayFocus(project, sessionId, callId, signal) {
     const call = await locateTrajectoryCall(ctx, sessionId, callId, signal)
     if (call?.mayMutate === false) return { matched: false }
@@ -417,21 +563,11 @@ export function mountGraphView(ctx, { binary, assets }) {
       entry.at >= Date.parse(task.started_at) && entry.at <= (Date.parse(task.ended_at) || Date.now())))
       .sort((a, b) => Number(ownTask(b)) - Number(ownTask(a)))
     if (direct && (call.mayMutate || observed.length)) candidates.unshift(direct)
-    const graph = `${origin}/api/projects/${project.id}/graph`
     for (const task of candidates) {
       signal.throwIfAborted()
-      const response = await fetch(`${graph}/task-comparison`, { method: 'POST', signal,
-        headers: { 'content-type': 'application/json', 'x-harness-token': csrf }, body: JSON.stringify(task) })
-      if (!response.ok) throw new Error(`Task comparison returned HTTP ${response.status}`)
-      const comparison = await response.json()
-      if (!comparison.available || comparison.from_id === comparison.through_id) continue
-      const [trajectory, batches] = await Promise.all([taskTrajectory(project, task, signal), loadReplayBatches(async cursor => {
-        const query = new URLSearchParams({ after_id: comparison.from_id, through_id: comparison.through_id, limit: 100 })
-        if (cursor !== null) query.set('before', cursor)
-        const page = await fetch(`${graph}/dependency-history?${query}`, { signal })
-        if (!page.ok) throw new Error(`Dependency history returned HTTP ${page.status}`)
-        return page.json()
-      }, signal)])
+      const { batches } = await loadTaskGraph(origin, project, csrf, task, signal)
+      if (!batches.length) continue
+      const trajectory = await taskTrajectory(project, task, signal)
       const matches = findTrajectorySteps(batches, associateTrajectory(batches, trajectory, task), sessionId, callId)
       if (matches.length) return { matched: true, projectId: project.id, sessionId, callId,
         taskSessionId: task.session_id, turnSeq: task.turn_seq, batchId: preferredTrajectoryStep(matches).batchId, matches }
@@ -478,6 +614,21 @@ export function mountGraphView(ctx, { binary, assets }) {
       if (!graphApiPath(req.method, path, id)) return reply(res, 404, 'Graph Map route unavailable for this project')
       if (req.method === 'GET' && path === `/api/projects/${id}/graph/task`) return replyJson(res, 200, project.task)
       if (req.method === 'GET' && path === `/api/projects/${id}/graph/live-events`) { await streamLive(sessionId, res, signal); return }
+      if (req.method === 'GET' && path === `/api/projects/${id}/graph/agent-snapshot`) {
+        const owner = url.searchParams.get('session_id'), seq = url.searchParams.get('turn_seq'), digest = url.searchParams.get('digest')
+        if (!validSessionId(owner) || !/^\d+$/.test(seq) || !/^[0-9a-f]{64}$/.test(digest)) return reply(res, 400, 'Invalid snapshot identity.')
+        const tasks = await projectTasks(await backend.start(root), project, sessionId, signal)
+        const task = tasks.find(row => row.session_id === owner && row.turn_seq === Number(seq))
+        const saved = task && await journal.history(id, task, digest)
+        return saved ? replyJson(res, 200, saved) : reply(res, 404, 'Snapshot unavailable.')
+      }
+      if (req.method === 'GET' && path === `/api/projects/${id}/graph/agent-report`) {
+        const owner = url.searchParams.get('session_id'), seq = url.searchParams.get('turn_seq')
+        if (!validSessionId(owner) || !/^\d+$/.test(seq) || !Number.isSafeInteger(Number(seq))) return reply(res, 400, 'Invalid task identity.')
+        const result = await reportFor(project, sessionId, owner, Number(seq), signal)
+        if (!signal.aborted) return result ? replyJson(res, 200, result) : reply(res, 404, 'Task is unavailable in this project.')
+        return
+      }
       if (req.method === 'GET' && path === `/api/projects/${id}/graph/code`) {
         const result = await queryCodeIndex({ id, root }, url.searchParams, signal)
         if (!signal.aborted) return replyJson(res, 200, result)
@@ -531,6 +682,33 @@ export function mountGraphView(ctx, { binary, assets }) {
         headers['x-harness-token'] = token
         headers['content-type'] = 'application/json'
         body = await readBody(req)
+      }
+      if (req.method === 'POST' && path === `/api/projects/${id}/graph/agent-prune`) {
+        const { csrf } = await projectBootstrap(origin, project, signal)
+        if (headers['x-harness-token'] !== csrf) return reply(res, 403, 'Invalid Graph Map token')
+        let selection
+        try { selection = JSON.parse(body.toString()) } catch { return reply(res, 400, 'Invalid cleanup request.') }
+        if (selection?.projectId !== id || ![7, 30, 90, 365].includes(selection.days)) return reply(res, 400, 'Invalid retention period.')
+        return replyJson(res, 200, await prune(id, selection.days))
+      }
+      if (req.method === 'POST' && path === `/api/projects/${id}/graph/agent-review`) {
+        const { csrf } = await projectBootstrap(origin, project, signal)
+        if (headers['x-harness-token'] !== csrf) return reply(res, 403, 'Invalid Graph Map token')
+        let selection
+        try { selection = JSON.parse(body.toString()) } catch { return reply(res, 400, 'Invalid task review.') }
+        const { session_id, turn_seq, verdict, stepId } = selection ?? {}
+        if (!validSessionId(session_id) || !Number.isSafeInteger(turn_seq) || turn_seq < 0 ||
+            !['accepted', 'needs-work', 'unrated'].includes(verdict)) return reply(res, 400, 'Invalid task review.')
+        const task = (await projectTasks(origin, project, sessionId, signal)).find(row => row.session_id === session_id && row.turn_seq === turn_seq)
+        if (!task) return reply(res, 404, 'Task is unavailable in this project.')
+        if (!task.ended_at || task.status === 'stopping') return reply(res, 409, 'Wait for the task to finish.')
+        if (stepId !== undefined) {
+          const trace = await readAgentSteps(ctx, task, root, signal)
+          if (!trace.steps.some(step => step.id === stepId)) return reply(res, 400, 'Invalid review step.')
+        }
+        signal.throwIfAborted()
+        await journal.recordReview(id, task, verdict, verdict === 'unrated' ? undefined : stepId)
+        return replyJson(res, 200, { saved: true })
       }
       if (req.method === 'POST' && path === `/api/projects/${id}/graph/runtime-traces`) {
         const bootstrap = await projectBootstrap(origin, project, signal)
@@ -633,9 +811,13 @@ export function mountGraphView(ctx, { binary, assets }) {
   }, { global: true })
   // Harness awaits the turn-stopping hook before entering another turn.
   // Capture there, then use turn/end to finalize the saved task metadata.
+  async function prune(id, days) {
+    const before = Date.now() - days * 86400000
+    const removed = await journal.prune(id, before)
+    return { ...removed, runs: await tree.prune(id, before) }
+  }
   const checkpoints = new Map()
   const taskProjects = new Map()
-  const activeProjects = new Map()
   const startedTasks = new Set()
   const taskKey = (sessionId, turn) => `${sessionId}:${turn}`
   async function captureTask(sessionId, event, signal) {
@@ -659,6 +841,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     })
     checkpoints.set(project.id, checkpoint)
     try { await checkpoint } finally { if (checkpoints.get(project.id) === checkpoint) checkpoints.delete(project.id) }
+    return { project, task }
   }
   function logCheckpoint(error) { if (!lifetime.signal.aborted) ctx.logger.warn('Graph Map task checkpoint:', error.message) }
   const stopTaskStarting = ctx.on?.('agent/pre-step', async ({ agent, turn, signal }, next) => {
@@ -668,7 +851,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     startedTasks.add(key)
     const control = AbortSignal.any([lifetime.signal, signal].filter(Boolean))
     try {
-      await captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'started' } } }, control)
+      await Promise.all([captures.get(key), captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'started' } } }, control)])
     } catch (error) { if (!control.aborted) logCheckpoint(error) }
     return decision
   }, { global: true })
@@ -680,18 +863,65 @@ export function mountGraphView(ctx, { binary, assets }) {
   }, { global: true })
   const stopTaskCapture = ctx.on?.('session/event', (session, event) => {
     if (lifetime.signal.aborted) return
+    // Pin the terminal cursor now. On immediate profile shutdown the session
+    // service can disappear before the graph checkpoint's HTTP round trip.
+    const ending = event.type === 'turn/end' && liveActivity.get(session.id)
+    const trace = ending?.root && ending.turn === event.data.turn && Number.isSafeInteger(ending.seq)
+      ? readAgentSteps(ctx, { session_id: session.id, turn_seq: ending.seq, turn_number: ending.turn },
+        ending.root, lifetime.signal, true).catch(() => undefined) : undefined
     recordActivity(session.id, event)
     if (event.type === 'turn/start') {
       const project = sessionProject(ctx, session.id, assets, lifetime.signal).catch(error => { logCheckpoint(error); return null })
       taskProjects.set(taskKey(session.id, event.data.turn), project)
       activeProjects.set(session.id, project)
+      tree.observe(session.id, event)
+      const active = liveActivity.get(session.id), key = taskKey(session.id, event.data.turn)
+      const task = { session_id: session.id, turn_seq: event.seq, started_at: new Date(event.time).toISOString() }
+      captures.set(key, project.then(async resolved => {
+        if (!resolved?.root || !Number.isSafeInteger(event.seq)) return
+        active.projectId = resolved.id
+        active.root = resolved.root
+        const capture = await captureScenarios(resolved.root)
+        await journal.capture(resolved.id, task, capture)
+        const days = Number(process.env.GRAPH_MAP_AGENT_RETENTION_DAYS)
+        if (Number.isSafeInteger(days) && days > 0 && days <= 3650 && (retained.get(resolved.id) ?? 0) < Date.now() - 86400000) {
+          retained.set(resolved.id, Date.now())
+          await prune(resolved.id, days)
+        }
+      }).catch(logCheckpoint))
       return
     }
+    tree.observe(session.id, event)
     if (event.type === 'workspace-root/change') { activeProjects.delete(session.id); return }
     if (event.type !== 'turn/end') return
     activeProjects.delete(session.id)
     // Also covers aborted or failed turns that skipped turn-stopping.
-    void captureTask(session.id, event, lifetime.signal).catch(logCheckpoint).finally(() => { const key = taskKey(session.id, event.data.turn); taskProjects.delete(key); startedTasks.delete(key) })
+    const key = taskKey(session.id, event.data.turn)
+    const done = captureTask(session.id, event, lifetime.signal).then(async captured => {
+      if (!captured || lifetime.signal.aborted) return
+      await reportFor(captured.project, session.id, session.id, captured.task.turn_seq, lifetime.signal, captured.task, await trace)
+    }).catch(logCheckpoint).finally(() => {
+      taskProjects.delete(key); startedTasks.delete(key); captures.delete(key); finalizing.delete(done)
+    })
+    finalizing.add(done)
+  }, { global: true })
+  const stopOutcomes = ctx.on?.('tools/result', (exec, result) => {
+    const sessionId = exec.agent?.id, active = liveActivity.get(sessionId)
+    if (!active || !Number.isSafeInteger(active.seq) || !validCall(exec.callId) || lifetime.signal.aborted) return
+    for (const signal of moduleSignals(exec, result)) recordSignal({ sessionId, callId: exec.callId, signal }, false)
+    const outcome = toolOutcome(exec, result)
+    if (!outcome) return
+    const at = Date.now(), callId = exec.callId, turnSeq = active.seq
+    const pending = Promise.resolve(activeProjects.get(sessionId)).then(async project => {
+      if (!project?.root || !await inWorkspace(project.root, outcome)) return
+      correlation.finish({ projectId: project.id, sessionId, turnSeq, startedAt: active.startedAt, callId, at, outcome })
+      const { exitCode, testRunner, status } = outcome
+      active.evidence.push({ kind: 'outcome', sessionId, turnSeq, callId, at, exitCode, testRunner, status })
+      publishLive(sessionId, { kind: 'agent-step' })
+      await journal.recordOutcome(project.id, sessionId, turnSeq, callId, at, outcome)
+    }).catch(() => { if (!lifetime.signal.aborted) ctx.logger.warn('Graph Map could not save a tool outcome.') })
+    pendingObservations.add(pending)
+    void pending.finally(() => pendingObservations.delete(pending))
   }, { global: true })
   const stopTrajectory = ctx.on?.('fs/observed', (target, _observation, actor) => {
     if (lifetime.signal.aborted || actor?.host || !validSessionId(actor?.agent?.id) || !['write', 'edit', 'apply_patch'].includes(actor.name)) return
@@ -703,22 +933,35 @@ export function mountGraphView(ctx, { binary, assets }) {
     catch { absolute = target.displayPath }
     if (!isAbsolute(absolute ?? '')) absolute = target.displayPath
     if (!isAbsolute(absolute ?? '')) return
-    const activeProject = activeProjects.get(sessionId)
+    const activeProject = activeProjects.get(sessionId), active = liveActivity.get(sessionId)
     const pending = Promise.resolve().then(async () => {
       const project = await (activeProject ?? sessionProject(ctx, sessionId, assets, lifetime.signal))
-      if (project?.root) { await journal.recordMutation(project, actor, absolute, at); publishLive(sessionId, { kind: 'mutation' }) }
+      if (project?.root) {
+        const entry = await journal.recordMutation(project, actor, absolute, at)
+        if (entry) active?.evidence?.push(entry)
+        publishLive(sessionId, { kind: 'mutation' })
+      }
     }).catch(error => { if (!lifetime.signal.aborted) ctx.logger.warn('Graph Map trajectory journal:', error.message) })
     pendingObservations.add(pending)
     void pending.finally(() => pendingObservations.delete(pending))
   }, { global: true })
   ctx.effect(() => async () => {
+    stopOutcomes?.()
+    correlation.dispose()
     stopTrajectory?.()
-    await Promise.allSettled([...pendingObservations])
-    lifetime.abort()
     stopWatchingTasks?.()
     stopTaskStarting?.()
     stopTaskStopping?.()
     stopTaskCapture?.()
+    // A profile may shut down immediately after turn/end. Give its queued
+    // checkpoint a chance to persist before cancelling network operations.
+    const grace = setTimeout(() => lifetime.abort(), 5000)
+    await Promise.allSettled([...pendingObservations, ...captures.values(), ...finalizing])
+    clearTimeout(grace)
+    lifetime.abort()
+    await Promise.allSettled([...finalizing])
+    await tree.dispose()
+    await journal.dispose()
     liveActivity.clear(); liveSubscribers.clear()
     dispose()
     await telemetryLauncher.dispose()

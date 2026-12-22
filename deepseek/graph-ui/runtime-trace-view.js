@@ -68,6 +68,11 @@ export function createRuntimeTraceView({ get, request, onFlow, onStatus }) {
   const originLabel = el('label', '', 'Browser origin (optional)')
   originLabel.append(origin)
   const note = el('p', 'runtime-trace-note', 'Graph Map configures detected development launchers automatically. For other SDKs, use the generated OTLP settings. Record selected fields as graphmap.request.<field> and graphmap.response.<field>.')
+  const tests = el('div', 'runtime-trace-note')
+  tests.append(el('strong', '', 'Trace an agent test'),
+    el('p', '', 'Start capture and run a traced service. Ask the agent to use this command in Harness for Node HTTP tests.'),
+    el('code', '', 'node --test --require "$DSH_GRAPH_MAP_NODE"'),
+    el('p', '', 'The preload sends traceparent only to configured local origins. Other test runners can forward DSH_GRAPH_MAP_TRACEPARENT to the service. Confirmed calls appear in Agent trace & evals.'))
   const snippet = el('pre', 'runtime-trace-config')
   snippet.hidden = true
   const copy = button('Copy OTLP settings', async () => {
@@ -79,7 +84,7 @@ export function createRuntimeTraceView({ get, request, onFlow, onStatus }) {
     }
   })
   copy.hidden = true
-  setup.append(fieldLabel, originLabel, note, snippet, copy)
+  setup.append(fieldLabel, originLabel, tests, note, snippet, copy)
   settings.append(setup)
   controls.append(start, stop, captureState, picker, followLabel, automatic, settings)
 
@@ -117,7 +122,7 @@ export function createRuntimeTraceView({ get, request, onFlow, onStatus }) {
         option.value = trace.id; picker.append(option)
       }
     }
-    if (follow.checked || !traces.some(trace => trace.id === selectedId)) selectedId = traces[0]?.id ?? ''
+    if (follow.checked || !selectedId) selectedId = traces[0]?.id ?? ''
     picker.disabled = !traces.length
     if (selectedId) picker.value = selectedId
     if (status.setup) applySetup(status.setup)
@@ -193,7 +198,8 @@ export function createRuntimeTraceView({ get, request, onFlow, onStatus }) {
       }
       if (!trace) {
         if (rendered) { rendered = ''; onFlow(null) }
-        onStatus(status.active ? 'Waiting for OpenTelemetry spans. Run a request in the instrumented application.' :
+        onStatus(selectedId ? 'Selected trace is no longer available. Choose a trace or follow the latest.' :
+          status.active ? 'Waiting for OpenTelemetry spans. Run a request in the instrumented application.' :
           'Start a local capture to view actual traces from an instrumented application.')
       } else {
         const key = trace.id + ':' + trace.revision
@@ -241,7 +247,10 @@ export function createRuntimeTraceView({ get, request, onFlow, onStatus }) {
   follow.addEventListener('change', () => poll(true))
   return {
     controls,
-    open() { active = true; controls.hidden = false; rendered = ''; lastSetupCheck = 0; poll(true) },
+    open(traceId) {
+      if (traceId) { selectedId = traceId; follow.checked = false }
+      active = true; controls.hidden = false; rendered = ''; lastSetupCheck = 0; poll(true)
+    },
     close() { active = false; controls.hidden = true; cancel(); action?.abort(); setupAction?.abort(); action = setupAction = undefined; rendered = '' },
   }
 }
