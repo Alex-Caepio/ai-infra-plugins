@@ -2,6 +2,8 @@
 @import url('./code-view.css');
 @import url('./inline-code.css');
 @import url('./request-flow.css');
+@import url('./agent-trace.css');
+@import url('./agent-tree.css');
 
 /* Show the actual indexed project; the Harness owns changing its workspace. */
 #add-project-form { display: none; }

@@ -7,6 +7,8 @@ window.__ModuleLoader__.load({
     let pendingJump, pendingReplay, nextReplayRequest = Date.now()
     const jumpListeners = new Set()
     const splitListeners = new Map()
+    const moduleListeners = new Map()
+    const moduleIds = new Set(['agent-guardrails', 'skill-foundry', 'skillcache', 'context-graph', 'system-orchestration'])
     const validSession = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)
     const validCall = id => typeof id === 'string' && id.length > 0 && id.length <= 512
 
@@ -236,7 +238,15 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => {
         splitListeners.set(sessionId, openSplit)
-        return () => splitListeners.delete(sessionId)
+        moduleListeners.set(sessionId, module => {
+          if (remote || !actions?.setView || !moduleIds.has(module)) return false
+          const target = 'ai-infra-' + module
+          const binding = context.get('uiConversation')?.binding(sessionId)
+          if (!binding || !context.slots.entriesOfSlot('conversation.view').some(entry => entry.id === target)) return false
+          binding.activate(target); actions.setView(target)
+          return true
+        })
+        return () => { splitListeners.delete(sessionId); moduleListeners.delete(sessionId) }
       }, [sessionId, actions, context, remote])
       useEffect(() => {
         if (!split) return
@@ -397,6 +407,18 @@ window.__ModuleLoader__.load({
           const message = event.data
           if (event.origin !== window.location.origin || event.source !== frame.current?.contentWindow || message?.sessionId !== sessionId) return
           if (message.kind === 'ai-infra-graph-split-open') { splitListeners.get(sessionId)?.(); return }
+          if (message.kind === 'ai-infra-graph-module') {
+            let ok = false
+            try { ok = moduleListeners.get(sessionId)?.(message.module) === true } catch {}
+            event.source.postMessage({ kind: 'ai-infra-graph-module-result', sessionId, ok }, event.origin)
+            return
+          }
+          if (message.kind === 'ai-infra-graph-request') {
+            const { turn, step } = message
+            if (![turn, step].every(value => Number.isSafeInteger(value) && value >= 0)) return
+            openView?.('trajectory', { kind: 'request', turn, step })
+            return
+          }
           if (message.kind === 'ai-infra-graph-task-request') { sendTask(); return }
           if (message.kind === 'ai-infra-graph-replay-ready') { sendReplay(); return }
           if (message.kind === 'ai-infra-graph-replay-accepted') {

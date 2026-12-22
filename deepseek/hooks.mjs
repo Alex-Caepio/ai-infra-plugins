@@ -184,6 +184,14 @@ export function apply(ctx, { plugin, root: configuredRoot }) {
     })
   }
 
+  // Observability must never influence a policy decision. The host checks
+  // that this call is live in the same project and binds the exact turn.
+  function signalGuard(exec, ruleId, status) {
+    try {
+      ctx.get?.('aiInfraGraphMap')?.recordSignal?.({ root, sessionId: exec.agent.id, callId: exec.callId,
+        signal: { module: 'agent-guardrails', sourceVersion: 'hooks-v1', ruleId, status } })
+    } catch { /* Graph Map is optional. */ }
+  }
   const warnings = new WeakMap()
   if (guard) {
     ctx.on('tools/pre-execute', async (exec, next) => {
@@ -191,9 +199,11 @@ export function apply(ctx, { plugin, root: configuredRoot }) {
       const role = exec.name === 'bash' ? 'pre-bash' : 'pre-write-edit'
       try {
         const context = await run(role, toolPayload(ctx, exec, 'PreToolUse'), exec.signal)
+        signalGuard(exec, guardRoles[role], context ? 'warn' : 'allow')
         if (context) warnings.set(exec.token, context)
       } catch (error) {
         if (exec.signal.aborted) return { kind: 'cancel' }
+        signalGuard(exec, guardRoles[role], 'deny')
         return { kind: 'deny', reason: error.message, info: { name: 'HookError', code: 'HOOK_DENIED' } }
       }
       return next()
@@ -216,6 +226,7 @@ export function apply(ctx, { plugin, root: configuredRoot }) {
       output = await run(delegated ? 'post-subagent' : 'post-write-edit', payload, exec.signal)
     } catch (error) {
       if (exec.signal.aborted) return next()
+      if (!delegated) signalGuard(exec, 'edit-loop', 'block')
       return {
         kind: 'block', feedback: [{ type: 'text', text: error.message }],
         info: { name: 'HookError', code: 'HOOK_BLOCKED' },
@@ -248,7 +259,9 @@ export function apply(ctx, { plugin, root: configuredRoot }) {
     const policy = ctx.get('aiInfraGuardHooks')
     try {
       await (policy?.root === root ? policy.admit : admit)(payload, exec.signal)
+      if (guard || policy?.root === root) signalGuard(exec, 'subagent-gate', 'allow')
     } catch (error) {
+      if (guard || policy?.root === root) signalGuard(exec, 'subagent-gate', 'deny')
       return {
         isError: true, content: [{ type: 'text', text: error.message }],
         error: { message: error.message, info: { name: 'HookError', code: 'HOOK_DENIED' } },

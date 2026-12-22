@@ -1,5 +1,4 @@
-import { constants } from 'node:fs'
-import { mkdir, open } from 'node:fs/promises'
+import { createAgentStore } from './agent-store.mjs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -10,13 +9,13 @@ const sessionPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 export const validSessionId = value => typeof value === 'string' && sessionPattern.test(value)
 export const validCall = value => typeof value === 'string' && value.length > 0 && value.length <= 512
 
-function projectPath(root, path, cwd = root) {
+export function projectPath(root, path, cwd = root) {
   if (typeof path !== 'string' || !path || path.includes('\0')) return null
   const file = relative(root, resolve(cwd, path))
   return file && file !== '..' && !file.startsWith('..' + sep) && !isAbsolute(file) ? file.split(sep).join('/') : null
 }
 
-function resultFiles(root, call, result) {
+export function resultFiles(root, call, result) {
   if (!writers.has(call.name) || result.message?.isError) return []
   const meta = result.meta ?? result.message?.meta
   const files = new Map()
@@ -111,43 +110,27 @@ const stateDirectory = () => process.env.GRAPH_MAP_STATE || join(process.env.XDG
 // result reaches the model), so it can resolve updates even inside nested calls.
 // A private append-only project journal survives restarts and plugin reloads.
 export function createTrajectoryJournal({ directory = join(stateDirectory(), 'trajectory-evidence') } = {}) {
-  const appends = new Map()
-  const filename = projectId => join(directory, `${projectId}.jsonl`)
-  async function append(projectId, entry) {
-    if (!/^[a-f0-9]{16}$/.test(projectId)) return
-    const previous = appends.get(projectId) ?? Promise.resolve()
-    const write = previous.catch(() => {}).then(async () => {
-      await mkdir(directory, { recursive: true, mode: 0o700 })
-      const file = await open(filename(projectId), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
-      try { await file.writeFile(JSON.stringify(entry) + '\n') } finally { await file.close() }
-    })
-    appends.set(projectId, write)
-    try { await write } finally { if (appends.get(projectId) === write) appends.delete(projectId) }
-  }
+  const store = createAgentStore(directory)
+  const { append } = store
   return {
+    ...store,
     recordMutation(project, actor, absolute, at) {
       const path = isAbsolute(absolute ?? '') && projectPath(project.root, absolute)
       if (!path || !writers.has(actor.name) || !validSessionId(actor.agent?.id) || !validCall(actor.callId)) return
-      return append(project.id, { sessionId: actor.agent.id, callId: actor.callId, rootCallId: actor.rootCallId || actor.callId,
-        tool: actor.name, at, path, evidence: 'observed-mutation' })
+      const entry = { sessionId: actor.agent.id, callId: actor.callId, rootCallId: actor.rootCallId || actor.callId,
+        tool: actor.name, at, path, evidence: 'observed-mutation' }
+      return append(project.id, entry).then(() => entry)
     },
-    async read(projectId, task, until, signal) {
-      if (!/^[a-f0-9]{16}$/.test(projectId)) return []
-      await appends.get(projectId)?.catch(() => {})
-      let file
-      try { file = await open(filename(projectId), constants.O_RDONLY | constants.O_NOFOLLOW) }
-      catch (error) { if (error.code === 'ENOENT') return []; throw error }
-      const observations = []
-      try {
-        const from = Date.parse(task.started_at), end = Date.parse(task.ended_at) || until
-        for await (const line of file.readLines()) {
-          signal.throwIfAborted()
-          let entry
-          try { entry = JSON.parse(line) } catch { continue }
-          if (entry.at >= from && entry.at <= end && validSessionId(entry.sessionId) && validCall(entry.callId)) observations.push(entry)
-        }
-      } finally { await file.close() }
-      return observations
+    // The durable session deliberately omits canonical shell exit codes.
+    // Keep only the normalized outcome, never the command, output or cwd.
+    recordOutcome(projectId, sessionId, turnSeq, callId, at, outcome) {
+      if (!validSessionId(sessionId) || !validCall(callId) || !Number.isSafeInteger(turnSeq)) return
+      return append(projectId, { kind: 'outcome', sessionId, turnSeq, callId, at,
+        exitCode: outcome.exitCode, testRunner: outcome.testRunner, status: outcome.status })
+    },
+    recordReview(projectId, task, verdict, stepId) {
+      return append(projectId, { kind: 'review', sessionId: task.session_id, turnSeq: task.turn_seq,
+        startedAt: Date.parse(task.started_at), at: Date.now(), verdict, stepId })
     },
   }
 }

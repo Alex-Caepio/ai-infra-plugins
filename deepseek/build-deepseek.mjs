@@ -88,6 +88,9 @@ function stage(id, dir) {
     cpSync(graphSources, web, { recursive: true })
     for (const file of [
       'entry.mjs', 'host.mjs', 'explanation.mjs', 'workbench-host.mjs', 'workbench.js', 'graph-export.js',
+      'agent-steps.mjs', 'agent-report.mjs', 'graph-eval.mjs', 'agent-trace.js', 'agent-trace.css',
+      'agent-store.mjs', 'agent-quality.mjs', 'agent-signals.mjs', 'agent-scenarios.mjs', 'run-scenario.mjs',
+      'agent-tree.mjs', 'agent-tree.js', 'agent-tree.css', 'agent-evaluations.js', 'agent-correlation.mjs', 'telemetry-test.cjs',
       'code-index.mjs', 'code-view.js', 'code-view.css', 'code-links.js', 'code-inspector.js', 'code-inspector.css',
       'inline-code.js', 'inline-network.js', 'inline-code.css',
       'request-flow-index.mjs', 'request-flow.js', 'request-flow.css',
@@ -110,12 +113,17 @@ function stage(id, dir) {
     // in-place update must register new server routes before serving the UI.
     const entry = readFileSync(join(web, 'entry.mjs'), 'utf8')
     const host = readFileSync(join(web, 'host.mjs'), 'utf8')
-    const revision = createHash('sha256').update(entry).update(host)
-      .update(readFileSync(join(web, 'code-index.mjs'))).update(readFileSync(join(web, 'request-flow-index.mjs')))
-      .update(readFileSync(join(web, 'runtime-traces.mjs'))).update(readFileSync(join(web, 'otlp-traces.mjs')))
-      .update(readFileSync(join(web, 'telemetry-plan.mjs'))).update(readFileSync(join(web, 'telemetry-launch.mjs')))
-      .digest('hex').slice(0, 12)
-    writeFileSync(join(web, 'host.mjs'), host.replace('./code-index.mjs', './code-index.mjs?v=' + revision))
+    const dependencies = ['agent-store.mjs', 'agent-quality.mjs', 'agent-signals.mjs', 'agent-scenarios.mjs',
+      'run-scenario.mjs', 'agent-tree.mjs', 'agent-correlation.mjs', 'agent-steps.mjs', 'agent-report.mjs', 'graph-eval.mjs', 'trajectory.mjs',
+      'code-index.mjs', 'request-flow-index.mjs', 'runtime-traces.mjs', 'otlp-traces.mjs',
+      'telemetry-plan.mjs', 'telemetry-launch.mjs']
+    const digest = createHash('sha256').update(entry).update(host)
+    for (const file of dependencies) digest.update(readFileSync(join(web, file)))
+    const revision = digest.digest('hex').slice(0, 12)
+    for (const file of ['host.mjs', ...dependencies]) {
+      const source = readFileSync(join(web, file), 'utf8')
+      writeFileSync(join(web, file), source.replace(/from '(\.\/[^']+\.mjs)'/g, "from '$1?v=" + revision + "'"))
+    }
     graphEntry = 'entry-' + revision + '.mjs'
     writeFileSync(join(web, graphEntry), entry.replace('./host.mjs', './host.mjs?v=' + revision))
     writeClientPackage(web, manifest.name + '-graph-ui', version, readFileSync(join(source, 'graph-ui/client.js.in'), 'utf8'), graphEntry)

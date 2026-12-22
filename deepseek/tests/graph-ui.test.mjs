@@ -101,6 +101,12 @@ test('Graph Map sends selected context only to its own conversation draft', () =
   assert.equal(drafts[0].options.prompt, data.prompt)
   assert.equal(posted[0].ok, true)
   assert.equal(chatOpened, true)
+  const model = { kind: 'ai-infra-graph-request', sessionId: binding.sessionId, turn: 1, step: 4 }
+  receive({ origin, source: frameWindow, data: { ...model, step: '1' } })
+  assert.equal(focus, undefined)
+  receive({ origin, source: frameWindow, data: model })
+  assert.deepEqual(JSON.parse(JSON.stringify(focus)), ['trajectory', { kind: 'request', turn: 1, step: 4 }])
+  focus = undefined
   rendered.props.onLoad()
   assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { kind: 'ai-infra-graph-task', sessionId: binding.sessionId, running: true, turn: 42 })
   receive({ origin, source: frameWindow, data: { kind: 'ai-infra-graph-task-request', sessionId: binding.sessionId } })
@@ -129,6 +135,8 @@ test('embedded Graph Map forwards only its configured project API', () => {
   assert.equal(graphApiPath('GET', base + '/task', id), true)
   assert.equal(graphApiPath('GET', base + '/tasks', id), true)
   assert.equal(graphApiPath('GET', base + '/task-actions', id), true)
+  assert.equal(graphApiPath('GET', base + '/agent-report', id), true)
+  assert.equal(graphApiPath('POST', base + '/agent-report', id), false)
   assert.equal(graphApiPath('GET', base + '/live-events', id), true)
   assert.equal(graphApiPath('GET', base + '/runtime-traces', id), true)
   assert.equal(graphApiPath('POST', base + '/runtime-traces', id), true)

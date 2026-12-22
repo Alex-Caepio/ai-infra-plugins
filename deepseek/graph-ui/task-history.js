@@ -5,6 +5,7 @@ import { bindReplayCamera, centerCameraAt, liveCameraBox, overviewCamera, resize
 import { createCodeLinks } from './code-links.js'
 import { codeLinkOptions, projectReader } from './code-view.js'
 import { createReplayMinimap } from './replay-minimap.js'
+import { mountAgentTrace } from './agent-trace.js'
 
 // Historical task comparisons use the same file/folder hierarchy on both sides.
 const svgNS = 'http://www.w3.org/2000/svg'
@@ -219,7 +220,7 @@ function renderTaskBatch(batch, openSite, compact = false, focus) {
   return section
 }
 
-export async function showTaskHistory({ dialog, request, graphPath, sessionId, projectId, focus, embedded = false, onReplayFrame = () => {}, onManual = () => {} }) {
+export async function showTaskHistory({ dialog, request, graphPath, sessionId, projectId, focus, trace = false, openRequest, embedded = false, onReplayFrame = () => {}, onManual = () => {} }) {
   const win = dialog('Task history'); win.element.classList.add('graph-task-dialog')
   const shell = el('div', undefined, 'graph-task-shell'), sidebar = el('aside', undefined, 'graph-task-sidebar'), content = el('section', undefined, 'graph-task-content')
   shell.append(sidebar, content); win.body.append(shell)
@@ -263,13 +264,13 @@ export async function showTaskHistory({ dialog, request, graphPath, sessionId, p
   async function loadTasks() {
     tasks = await get('tasks')
     if (!win.element.open) return
-    const taskKey = requestedFocus ? `${requestedFocus.taskSessionId}:${requestedFocus.turnSeq}` : selected ? keyOf(selected) : bookmark?.task
+    const taskKey = requestedFocus ? `${requestedFocus.taskSessionId}:${requestedFocus.turnSeq}` : selected ? keyOf(selected) : trace ? undefined : bookmark?.task
     const current = tasks.find(task => keyOf(task) === taskKey)
     if (requestedFocus && !current) {
       renderTasks(); content.replaceChildren(el('p', 'The selected action’s task is unavailable in this project.', 'knowledge-note')); requestedFocus = undefined; return
     }
     renderTasks()
-    const initial = current ?? (embedded ? tasks.find(task => task.session_id === sessionId) : undefined) ?? tasks[0]
+    const initial = current ?? (embedded || trace ? tasks.find(task => task.session_id === sessionId) : undefined) ?? tasks[0]
     if (initial) await select(initial)
     else content.replaceChildren(el('p', 'Task comparisons appear when Harness starts running tasks in this workspace.', 'knowledge-note'))
   }
@@ -280,12 +281,44 @@ export async function showTaskHistory({ dialog, request, graphPath, sessionId, p
     controller?.abort(); activeReplay = undefined; if (embedded) onReplayFrame(null); controller = new AbortController(); const { signal } = controller; const version = ++selectionVersion
     const title = el('h3', task.prompt || `Task ${task.turn_number}`)
     const detail = el('p', `${new Date(task.started_at).toLocaleString()} → ${task.ended_at ? new Date(task.ended_at).toLocaleString() : 'Now'} · ${task.status}`, 'knowledge-note')
-    content.replaceChildren(title, detail, el('p', 'Loading task comparison…', 'knowledge-note'))
+    const tabs = el('div', undefined, 'graph-task-controls')
+    if (!embedded) {
+      for (const [value, name] of [[true, 'Agent trace & evals'], [false, 'Graph history']]) {
+        const tab = button(name, () => { if (trace !== value) { trace = value; void select(task) } })
+        tab.classList.add('agent-activate')
+        tab.setAttribute('aria-pressed', String(trace === value))
+        tabs.append(tab)
+      }
+    }
+    const header = embedded ? [] : [tabs, title, detail]
+    content.scrollTop = 0
+    content.replaceChildren(...header)
+    if (trace) {
+      mountAgentTrace(content, {
+        task, tasks, sessionId, get, request, graphPath, signal,
+        onFinal(report) {
+          if (report.endedAt == null || task.status === report.status && task.ended_at) return
+          task.status = report.status; task.ended_at = new Date(report.endedAt).toISOString()
+          detail.textContent = new Date(task.started_at).toLocaleString() + ' → ' + new Date(report.endedAt).toLocaleString() + ' · ' + task.status
+          renderTasks()
+        },
+        openRequest: openRequest && (traceId => { win.close(); openRequest(traceId) }),
+        openReplay(step, batchId, path) {
+          const matches = step?.links.some(link => link.batchId === batchId) ? step.links
+            : [{ batchId, paths: path ? [path] : [], evidence: 'graph-update', tool: 'Dependency change' }]
+          requestedFocus = { taskSessionId: task.session_id, turnSeq: task.turn_seq, sessionId: task.session_id,
+            callId: step?.callId, batchId, matches, fromAgent: true }
+          trace = false
+          void select(task)
+        },
+      })
+      return
+    }
+    content.append(el('p', 'Loading task comparison…', 'knowledge-note'))
     try {
       let comparison = await request('task-comparison', task, signal)
       if (signal.aborted || version !== selectionVersion) return
-      content.replaceChildren(title, detail)
-      if (embedded) { title.hidden = true; detail.hidden = true }
+      content.replaceChildren(...header)
       if (!comparison.available) { content.append(el('p', comparison.reason || 'History is unavailable for this task.', 'knowledge-note')); return }
       if (!comparison.dependency_history_complete) content.append(el('p', 'This comparison is reconstructed from retained dependency history. Earlier unrecorded changes may be missing.', 'knowledge-note'))
       if (!comparison.file_history_complete) content.append(el('p', 'File-only changes from earlier versions may be unavailable.', 'knowledge-note'))
@@ -343,7 +376,7 @@ export async function showTaskHistory({ dialog, request, graphPath, sessionId, p
       function renderFocus() {
         focusPanel.hidden = mode !== 'replay' || !selectedFocus
         if (focusPanel.hidden) return
-        focusPanel.replaceChildren(el('strong', `From Trajectory · ${focusMatch?.tool ?? 'Selected action'}`))
+        focusPanel.replaceChildren(el('strong', `From ${selectedFocus.fromAgent ? 'Agent trace' : 'Trajectory'} · ${focusMatch?.tool ?? 'Selected action'}`))
         const match = currentMatch(), index = matches.indexOf(match)
         focusPanel.append(el('span', match ? `${evidenceLabels[match.evidence]} · Match ${index + 1} of ${matches.length}` : `${matches.length} linked graph ${matches.length === 1 ? 'update' : 'updates'}`, 'graph-replay-focus-note'))
         const previousMatch = index < 0 ? matches.findLast(item => item.position < replayFrame?.position) : matches[index - 1]
@@ -364,7 +397,7 @@ export async function showTaskHistory({ dialog, request, graphPath, sessionId, p
         if (event.source === window.parent && event.origin === window.location.origin && event.data?.kind === 'ai-infra-graph-trajectory-result' && event.data.sessionId === sessionId && event.data.ok === false)
           trajectoryPanel.append(el('p', 'Trajectory could not be opened for this conversation.', 'error-text'))
       }, { signal })
-      const evidenceLabels = { 'observed-mutation': 'Observed file mutation', 'recorded-diff': 'Recorded tool diff', 'declared-file': 'Declared file path', 'timing-only': 'Timing only · possible action' }
+      const evidenceLabels = { 'graph-update': 'Indexed graph update', 'observed-mutation': 'Observed file mutation', 'recorded-diff': 'Recorded tool diff', 'declared-file': 'Declared file path', 'timing-only': 'Timing only · possible action' }
       function updateAssociations() {
         if (batches && trajectory) linkedActions = associateTrajectory(batches, trajectory, task)
         renderTrajectory(); publishFrame()
@@ -400,13 +433,13 @@ export async function showTaskHistory({ dialog, request, graphPath, sessionId, p
         }
         for (const action of actions) {
           const row = el('div', undefined, 'graph-trajectory-action')
-          const focused = selectedFocus && currentMatch() ? matchesTrajectoryCall(action, selectedFocus.sessionId, selectedFocus.callId) : embedded && action.sessionId === sessionId
+          const focused = selectedFocus && currentMatch() ? !!selectedFocus.callId && matchesTrajectoryCall(action, selectedFocus.sessionId, selectedFocus.callId) : embedded && action.sessionId === sessionId
           if (focused) row.dataset.actionFocus = 'true'
           const description = el('div', undefined, 'graph-trajectory-description')
           const name = el('strong', action.tool)
           const evidence = el('span', evidenceLabels[action.evidence], 'graph-trajectory-evidence'); evidence.dataset.evidence = action.evidence
           description.append(name, evidence)
-          if (focused) description.append(el('span', selectedFocus && currentMatch() ? 'Selected in Trajectory' : 'At this Replay step', 'graph-trajectory-selected'))
+          if (focused) description.append(el('span', selectedFocus?.fromAgent ? 'Selected in Agent trace' : selectedFocus && currentMatch() ? 'Selected in Trajectory' : 'At this Replay step', 'graph-trajectory-selected'))
           const time = new Date(action.startedAt)
           description.append(el('small', `${Number.isFinite(time.getTime()) ? time.toLocaleTimeString() : 'Time unavailable'}${action.sessionId !== task.session_id ? ' · Other conversation' : ''}`))
           if (action.paths.length) description.append(el('small', action.paths.join(' · '), 'graph-trajectory-paths'))
@@ -822,7 +855,7 @@ export async function showTaskHistory({ dialog, request, graphPath, sessionId, p
         finally {if(generation===historyVersion){loading=false;more.disabled=false}}
       }
       await loadPage()
-    } catch (error) { if (!signal.aborted && version===selectionVersion) content.replaceChildren(title, detail, el('p', error.message, 'error-text')) }
+    } catch (error) { if (!signal.aborted && version===selectionVersion) content.replaceChildren(...header, el('p', error.message, 'error-text')) }
   }
   try { await loadTasks() } catch (error) { if (win.element.open) content.replaceChildren(el('p', error.message, 'error-text')) }
   return {

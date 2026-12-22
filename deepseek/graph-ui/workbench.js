@@ -269,7 +269,15 @@ export function mountWorkbench() {
     const option = el('option', label); option.value = value; exportSelect.append(option)
   }
   exportSelect.addEventListener('change', event => { event.stopPropagation(); const value = exportSelect.value; exportSelect.value = ''; if (value) exportGraph(value).catch(showFailure) })
-  const openHistory = focus => showTaskHistory({ dialog, request: graphRequest, graphPath, sessionId, projectId, focus })
+  const openHistory = (focus, trace = false) => showTaskHistory({
+    dialog, request: graphRequest, graphPath, sessionId, projectId, focus, trace,
+    openRequest: document.getElementById('graph-map')?.open ? traceId => {
+      requestFlow?.open({ traceId })
+      requestFlowButton?.setAttribute('aria-pressed', 'true')
+    } : undefined,
+  })
+  const traceButton = () => button('Agent trace & evals', () => openHistory(undefined, true))
+  document.querySelector('.standalone-toolbar')?.append(traceButton())
   const mapBody = document.querySelector('#graph-map .graph-map-body')
   if (mapBody) {
     requestFlow = mountRequestFlow({ container: mapBody, get, request: graphRequest, openSource: location => showWorkingSource(location, get) })
@@ -279,7 +287,7 @@ export function mountWorkbench() {
     document.getElementById('graph-map-lens-tabs')?.addEventListener('click', () => requestFlow.close(), true)
     document.getElementById('graph-map')?.addEventListener('close', () => requestFlow.close())
   }
-  group.append(button('Code View', () => openCode()))
+  group.append(traceButton(), button('Code View', () => openCode()))
   if (requestFlowButton) group.append(requestFlowButton)
   group.append(button('Refresh view', () => graph.graph_workbench_action('refresh', 'view')), button('AI architecture', () => analyze('architecture')), button('Compare Git', compareRevisions), button('Task history', () => openHistory()), button('Views', namedViews), exportSelect, status)
   bar.append(group)

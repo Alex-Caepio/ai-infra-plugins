@@ -29,12 +29,12 @@ async function fixture(t, plugin) {
   }
   const { apply } = await import(pathToFileURL(join(stage, 'hooks.mjs')))
   const on = {}
-  const context = []
+  const context = [], facts = []
   const warnings = []
   const ctx = {
     on(name, fn) { on[name] = fn },
     provide() {},
-    get() {},
+    get(key) { if (key === 'aiInfraGraphMap') return { recordSignal(data) { facts.push(data) } } },
     effect(setup) { t.after(setup()) },
     workingDirectory: {
       get: session => session.cwd,
@@ -43,7 +43,7 @@ async function fixture(t, plugin) {
     logger: { warn: str => warnings.push(str) },
   }
   const agent = {
-    session: { header: { id: 'test-1' }, cwd: root, seq: 0, readEvents: async () => [] },
+    id: 'test-1', session: { header: { id: 'test-1' }, cwd: root, seq: 0, readEvents: async () => [] },
     inject: message => context.push(message),
     steer: message => context.push(message),
   }
@@ -53,16 +53,18 @@ async function fixture(t, plugin) {
   })
   const pre = (name, args, next = async () => ({ kind: 'allow' })) =>
     on['tools/pre-execute'](call(name, args), next)
-  return { root, agent, context, on, pre, call, warnings }
+  return { root, agent, context, on, pre, call, warnings, facts }
 }
 
 for (const plugin of ['agent-guardrails', 'ai-infra-mod']) {
   test(`${plugin} enforces command and file policies inside the selected local project`, async t => {
-    const { pre, agent, root } = await fixture(t, plugin)
+    const { pre, agent, root, facts } = await fixture(t, plugin)
     const command = 'git clean --dry-run --force'
     const denied = await pre('bash', { command })
     assert.equal(denied.kind, 'deny')
     assert.equal(denied.info.code, 'HOOK_DENIED')
+    assert.deepEqual(facts[0], { root, sessionId:'test-1', callId:'call', signal:{
+      module:'agent-guardrails', sourceVersion:'hooks-v1', ruleId:'bash-guard', status:'deny' } })
     assert.equal((await pre('bash', { command: 'git status' })).kind, 'allow')
     const ask = { kind: 'ask', reason: 'host policy' }
     assert.equal(await pre('bash', { command: 'pwd' }, async () => ask), ask)
