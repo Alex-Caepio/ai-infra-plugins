@@ -87,7 +87,7 @@ function stage(id, dir) {
     const web = join(dir, 'graph-ui')
     cpSync(graphSources, web, { recursive: true })
     for (const file of [
-      'review-host.mjs', 'review-snapshot.mjs', 'review-analysis.mjs', 'review-context.mjs', 'review-model.mjs', 'review-consensus.mjs', 'review-consensus-host.mjs', 'review-native.mjs', 'review-native-tools.mjs', 'review-github.mjs', 'review-mode.js', 'review-mode.css',
+      'review-host.mjs', 'review-snapshot.mjs', 'review-analysis.mjs', 'review-context.mjs', 'review-model.mjs', 'review-consensus.mjs', 'review-consensus-host.mjs', 'review-repair.mjs', 'review-repair-host.mjs', 'review-native.mjs', 'review-native-tools.mjs', 'review-github.mjs', 'review-mode.js', 'review-mode.css',
       'entry.mjs', 'host.mjs', 'explanation.mjs', 'workbench-host.mjs', 'workbench.js', 'graph-export.js',
       'agent-steps.mjs', 'agent-report.mjs', 'graph-eval.mjs', 'agent-trace.js', 'agent-trace.css',
       'agent-store.mjs', 'agent-quality.mjs', 'agent-signals.mjs', 'agent-scenarios.mjs', 'run-scenario.mjs',
@@ -114,7 +114,7 @@ function stage(id, dir) {
     // in-place update must register new server routes before serving the UI.
     const entry = readFileSync(join(web, 'entry.mjs'), 'utf8')
     const host = readFileSync(join(web, 'host.mjs'), 'utf8')
-    const dependencies = ['review-host.mjs', 'review-snapshot.mjs', 'review-analysis.mjs', 'review-context.mjs', 'review-model.mjs', 'review-consensus.mjs', 'review-consensus-host.mjs', 'review-native.mjs', 'review-native-tools.mjs', 'review-github.mjs', 'agent-store.mjs', 'agent-quality.mjs', 'agent-signals.mjs', 'agent-scenarios.mjs',
+    const dependencies = ['review-host.mjs', 'review-snapshot.mjs', 'review-analysis.mjs', 'review-context.mjs', 'review-model.mjs', 'review-consensus.mjs', 'review-consensus-host.mjs', 'review-repair.mjs', 'review-repair-host.mjs', 'review-native.mjs', 'review-native-tools.mjs', 'review-github.mjs', 'agent-store.mjs', 'agent-quality.mjs', 'agent-signals.mjs', 'agent-scenarios.mjs',
       'run-scenario.mjs', 'agent-tree.mjs', 'agent-correlation.mjs', 'agent-steps.mjs', 'agent-report.mjs', 'graph-eval.mjs', 'trajectory.mjs',
       'code-index.mjs', 'request-flow-index.mjs', 'runtime-traces.mjs', 'otlp-traces.mjs',
       'telemetry-plan.mjs', 'telemetry-launch.mjs']
