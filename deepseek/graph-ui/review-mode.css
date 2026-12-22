@@ -131,3 +131,6 @@
 .review-report-finding[data-consensus=confirmed] { border-left:3px solid var(--review-green); }
 .review-report-finding[data-consensus=disputed] { border-left:3px solid var(--review-amber); }
 .review-report-audit summary { cursor:pointer; font-weight:600; }
+
+.review-repair-panel { display:grid; gap:7px; padding:8px; border:1px solid var(--line); border-left:3px solid var(--review-green); border-radius:6px; overflow-wrap:anywhere; }
+.review-repair-panel .review-context-run { margin:2px 0; }

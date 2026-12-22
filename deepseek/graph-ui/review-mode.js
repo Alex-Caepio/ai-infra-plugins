@@ -264,6 +264,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if (m.unknownDiffs) totals.append(el('small', 'review-muted', m.unknownDiffs + ' files without full diffs'))
     if (review.consensus) totals.append(action('Final report · '+review.consensus.status,openFinalReport))
     else totals.append(action('Final report',openFinalReport))
+    if(review.repairSource?.sourceReviewId)totals.append(action('Original review',()=>openReviewSnapshot(review.repairSource.sourceReviewId)))
     totals.append(action('Export review',run(async()=>download({...review,finalReport:await call('review-report')}))))
   }
   function renderList() {
@@ -577,9 +578,9 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       const {graphFindings:_,fileCounts,lineCounts,...updates}=progress
       lineFindings=new Map(lineCounts?.map(row=>[row.key,row.count])??[])
       const previousJob=currentDetail.job?.status
-      const previousConsensus=JSON.stringify([review.consensus,review.consensusJob])
-      review.consensus=updates.consensus;review.consensusJob=updates.consensusJob
-      const changedConsensus=previousConsensus!==JSON.stringify([review.consensus,review.consensusJob])
+      const previousConsensus=JSON.stringify([review.consensus,review.consensusJob,review.repair])
+      review.consensus=updates.consensus;review.consensusJob=updates.consensusJob;review.repair=updates.repair
+      const changedConsensus=previousConsensus!==JSON.stringify([review.consensus,review.consensusJob,review.repair])
       if (updates.job?.status && previousJob!==updates.job.status) {
         message(updates.job.error??('Native AI review · '+updates.job.status),updates.job.status==='error')
         if (updates.job.status!=='running') void updateSummary().catch(reportError)
@@ -631,6 +632,65 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if (report.error) execution.append(el('p','review-muted',report.error))
     content.append(execution)
   }
+  async function openReviewSnapshot(id,ref) {
+    diagramController?.abort();operation?.abort();generation++
+    const result=await post({action:'restore',id})
+    if(!isActive())return
+    review=result;reportSelection='';graphFindings=[];lineFindings=null;progressKey=undefined;expanded.clear();selectedLine=undefined;selectedMethod=undefined;offset=0;fitPending=true
+    selected=ref?.path??review.files[0]?.path;activeTab='findings';setStatus();renderSummary();renderList()
+    if(selected){if(ref)side.value=ref.side;await selectFile(selected,true);if(ref)await focusLine(ref.path,{side:ref.side,line:ref.line})}
+    else{currentDetail=undefined;detail.replaceChildren();await renderFinalReport(detail)}
+  }
+  function renderRepair(content,repair,full=false) {
+    if(!repair||repair.status==='idle')return
+    const section=el('section','review-repair-panel')
+    section.append(el('strong','','Fix & re-review'),badge(repair.status,repair.status==='completed'?'added':'finding'),el('small','review-muted',repair.phase??''))
+    if(repair.error)section.append(el('p','review-muted',repair.error))
+    if(repair.fixer){
+      const row=el('div','review-context-run');row.append(badge('Native Fixer','reviewer'),badge(repair.fixer.status,repair.fixer.status==='completed'?'added':'finding'))
+      if(repair.fixer.pagesRead!=null)row.append(el('small','review-muted',repair.fixer.pagesRead+' / '+repair.fixer.totalPages+' evidence pages · '+(repair.fixer.plannedFiles??0)+' staged files'))
+      if(repair.fixer.callId)row.append(action('Fixer Trajectory ↗',()=>trajectory(repair.fixer),'review-link'))
+      if(repair.fixer.summary)row.append(el('p','',repair.fixer.summary))
+      section.append(row)
+    }
+    if(repair.changes?.length)section.append(el('small','review-muted',repair.changes.length+' applied files · '+repair.changes.map(change=>change.path).join(', ')))
+    if(repair.externalChanges?.length)section.append(el('small','review-muted','Concurrent workspace changes · '+repair.externalChanges.join(', ')))
+    if(repair.repairReviewId)section.append(action('Open repair diff',run(()=>openReviewSnapshot(repair.repairReviewId))))
+    if(repair.canCancel)section.append(action('Cancel repair & re-review',run(async()=>{await call('cancel-repair');message('Stopping repair workflow…')})))
+    if(repair.verifiers?.length){
+      section.append(el('strong','','Post-fix verification'))
+      for(const verifier of repair.verifiers){
+        const row=el('div','review-context-run');row.append(roleBadge(verifier.role),badge(verifier.status,verifier.status==='completed'?'added':'finding'),el('small','review-muted',verifier.assessed+' / '+verifier.expected+' fixes assessed'))
+        if(verifier.callId)row.append(action('Verification Trajectory ↗',()=>trajectory(verifier),'review-link'))
+        if(verifier.error)row.append(el('small','review-muted',verifier.error))
+        section.append(row)
+      }
+    }
+    if(repair.outcomes?.length){
+      const verified=repair.outcomes.filter(item=>item.status==='verified-fixed').length
+      section.append(badge(verified+' / '+repair.outcomes.length+' verified fixed',verified===repair.outcomes.length?'added':'finding'))
+    }
+    if(repair.regression)section.append(el('p','','Repair diff re-review · '+repair.regression.status+' · '+repair.regression.openFindings+' open findings'))
+    if(full&&repair.issues?.length){
+      const decisions=Map.groupBy(repair.votes??[],vote=>vote.findingId)
+      for(const issue of repair.issues){
+        const outcome=repair.outcomes?.find(item=>item.id===issue.id),fix=repair.fixer?.items?.find(item=>item.id===issue.id)
+        const card=el('article','review-finding');card.append(badge(outcome?.status??fix?.status??'pending',outcome?.status==='verified-fixed'?'added':'finding'),el('strong','',issue.finding.title),el('p','',fix?.reason??issue.finding.explanation))
+        if(decisions.get(issue.id)?.length){
+          const audit=el('details','review-report-audit');audit.append(el('summary','','Verification evidence'))
+          for(const vote of decisions.get(issue.id)){
+            const judgment=el('div','review-peer-judgment');judgment.append(roleBadge(vote.role),badge(vote.verdict==='reject'?'corrected':vote.verdict==='confirm'?'still present':'uncertain',vote.verdict==='reject'?'added':'finding'),el('p','',vote.reason))
+            for(const ref of vote.references??[])if(repair.repairReviewId)judgment.append(action(ref.side+' · '+ref.path+':'+ref.line,run(()=>openReviewSnapshot(repair.repairReviewId,ref)),'review-link'))
+            if(vote.native?.callId)judgment.append(action('Verification Trajectory ↗',()=>trajectory(vote.native),'review-link'))
+            audit.append(judgment)
+          }
+          card.append(audit)
+        }
+        section.append(card)
+      }
+    }
+    content.append(section)
+  }
   function sourceAction(ref) {
     return action(ref.side+' · '+ref.path+':'+ref.line,async()=>{side.value=ref.side;await selectFile(ref.path);await focusLine(ref.path,{side:ref.side,line:ref.line})},'review-link')
   }
@@ -647,6 +707,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       lines.push('')
     }
     if(report.conflicts?.length)lines.push('## Contradictions','',...report.conflicts.map(conflict=>`- ${conflict.status}: ${conflict.findings.map(id=>candidates.get(id)?.title??id).join(' / ')}${conflict.accepted?' · accepted '+candidates.get(conflict.accepted)?.title:''}`),'')
+    if(data.repair?.id) {const repair=data.repair;lines.push('## Native repair & re-review','',`Status: ${repair.status}`,`Applied files: ${(repair.changes??[]).map(change=>change.path).join(', ')}`,'',...(repair.outcomes??[]).map(outcome=>`- ${repair.issues?.find(issue=>issue.id===outcome.id)?.finding.title??outcome.id}: ${outcome.status}`),'');if(repair.regression)lines.push(`Regression review: ${repair.regression.status}, ${repair.regression.openFindings} open findings`,'')}
     if(data.human?.length)lines.push('## Manual and imported findings','',...data.human.map(finding=>`- ${finding.path}:${finding.line} · ${finding.title}: ${finding.explanation}`))
     return lines.join('\n')
   }
@@ -670,7 +731,13 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
         controls.append(reconcile)
         if(data.job?.canCancel)controls.append(action('Cancel reconciliation',run(async()=>{await call('cancel-consensus');message('Stopping peer review…')})))
       }
+      if(!reportSelection&&data.repair?.eligibleCount){
+        const fix=action('Fix confirmed & re-review',run(async()=>{fix.disabled=true;try{await call('start-repair');progressKey=undefined;void pollReview()}finally{fix.disabled=false}}))
+        fix.disabled=!data.repair.canStart||data.job?.status==='running'||currentDetail?.job?.status==='running'
+        controls.append(fix)
+      }
       if(controls.childElementCount)content.append(controls)
+      if(!reportSelection&&data.repair)renderRepair(content,data.repair,true)
       if (!report) content.append(el('p','review-muted','Run AI review on a changed file to generate the report.'))
       else {
         const coverage=report.coverage
@@ -736,17 +803,19 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const tools = el('div', 'review-actions')
     const role = select('Reviewer', [['all', 'All 7 reviewers'], ...roles.map(role => [role, titleCase(role)])])
     const askRequirements = field('Task requirements (optional)', review.task?.prompt ?? '')
+    const autoFix=el('input');autoFix.type='checkbox';autoFix.setAttribute('aria-label','Fix confirmed automatically after review');autoFix.disabled=review.head!=='work'
+    const autoLabel=el('label','review-check');autoLabel.append(autoFix,' Fix confirmed automatically after review')
     const evaluate = action('Run AI review', run(async () => {
       const key=review.id+':'+file.path
       reviewing.add(key); evaluate.disabled = true
       message('Collecting complete source and dependency chains, then running independent Harness reviews for ' + file.path + '…')
       try {
-        await call('start-reviewers', { path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value })
+        await call('start-reviewers', { path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value,autoFix:autoFix.checked })
         progressKey=undefined
       } finally { reviewing.delete(key); evaluate.disabled = false; void pollReview() }
     }))
-    evaluate.disabled = !file.diffAvailable || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
-    tools.append(role, askRequirements, evaluate)
+    evaluate.disabled = !file.diffAvailable || review.repair?.status==='running' || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
+    tools.append(role, askRequirements, evaluate,autoLabel)
     if (file.job?.canCancel) tools.append(action('Cancel review',run(async()=>{ await call('cancel-reviewers',{path:file.path}); message('Stopping native reviewers…') })))
     content.append(tools)
     content.append(el('small','review-muted','Native reviewers report findings live. Peer reviewers and a coordinator then verify evidence, reconcile duplicates and resolve disagreements.'))
@@ -766,6 +835,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     }
     if (execution.childElementCount) content.append(execution)
     if (review.consensus) { renderPeerExecution(content,review.consensus);content.append(action('Open final report',openFinalReport)) }
+    if(review.repair)renderRepair(content,review.repair)
     if (file.legacyChecks?.length) content.append(el('small','review-muted','Earlier local-context checks · ' + file.legacyChecks.join(', ')))
     if (file.previousFindings?.length) {
       content.append(el('strong', '', 'Findings from the previous file version'))
@@ -919,17 +989,19 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     content.append(action('Open live Request Flow', () => openRequest()))
   }
   function renderHistory(content) {
-    const config = review.automatic ?? {capture:false,models:false,limit:3}
+    const config = review.automatic ?? {capture:false,models:false,limit:3,autoFix:false}
     const capture = el('input'); capture.type = 'checkbox'; capture.checked = config.capture
     const models = el('input'); models.type = 'checkbox'; models.checked = config.models
     const captureLabel = el('label','review-check'); captureLabel.append(capture, ' Capture task source snapshots')
     const modelsLabel = el('label','review-check'); modelsLabel.append(models, ' Automatically run 7 AI reviewers after a task')
+    const autoFix=el('input');autoFix.type='checkbox';autoFix.checked=!!config.autoFix
+    const fixLabel=el('label','review-check');fixLabel.append(autoFix,' Automatically fix confirmed findings and re-review')
     const limit = field('Max changed files per automatic review',String(config.limit),'number'); limit.min='1'; limit.max='10'
     const settings = el('div','review-form')
-    settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,limit,
+    settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,fixLabel,limit,
       el('small','review-muted','Capturing source adds work at the task boundaries. AI reviews use the selected Harness model and may consume tokens.'),
       action('Save settings',run(async()=>{
-        review.automatic = await post({action:'settings',capture:capture.checked,models:models.checked,limit:Number(limit.value)})
+        review.automatic = await post({action:'settings',capture:capture.checked,models:models.checked,limit:Number(limit.value),autoFix:autoFix.checked})
         message('Automatic review settings saved.'); if (currentDetail) renderDetail(); else {detail.replaceChildren();renderHistory(detail)}
       })))
     content.append(settings)

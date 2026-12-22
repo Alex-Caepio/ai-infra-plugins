@@ -10,6 +10,7 @@ import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath, revi
 import { coverageSummary, digest, impactGraph, parseCoverage, reviewGraph } from './review-analysis.mjs'
 import { reviewers } from './review-model.mjs'
 import { createReviewConsensus, consensusSchema } from './review-consensus-host.mjs'
+import { createReviewRepair, repairSchema } from './review-repair-host.mjs'
 import { collectReviewContext } from './review-context.mjs'
 import { loadPull, publishPull } from './review-github.mjs'
 import { createTaskReplay } from './task-replay.js'
@@ -117,6 +118,19 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
   const jobKey = (project,review,path) => [project.id,review.id,path].join(':')
   let disposed = false
   const consensus=createReviewConsensus({nativeReview,launchReviewer,loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal)})
+  const repair=createReviewRepair({binary,nativeReview,consensus,launchReviewer,
+    loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal),
+    saveSnapshot:remember,sourceDirectory:project=>sourcesFor(project),reviewPatch:async({project,sessionId,review,roles,signal})=>{
+      const db=await database(project.id),files=review.files.filter(file=>file.diffAvailable),evidenceCache=new Map()
+      const selected=roles.length?roles:Object.keys(reviewers)
+      for(const file of files) {
+        signal.throwIfAborted()
+        await handle(project,sessionId,{action:'reviewers',id:review.id,path:file.path,roles:selected,requirements:'Independently review this applied repair for regressions and missing validation.'},signal,{deferConsensus:true,evidenceCache,internalRepair:true})
+      }
+      const report=files.length?await consensus.run({db,project,review,sessionId,signal,evidenceCache}):null
+      const openFindings=consensus.effective(db,review).filter(finding=>finding.state==='open').length
+      return {reviewId:review.id,reportId:report?.id,status:report?.status??'partial',openFindings,counts:report?.counts,complete:report?.status==='completed'&&files.length===review.files.length}
+    }})
   async function database(projectId) {
     if (!/^[a-f0-9]{16}$/.test(projectId)) throw new Error('Invalid project.')
     if (!databases.has(projectId)) {
@@ -144,7 +158,8 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
           CREATE TABLE IF NOT EXISTS coverage_records(review TEXT PRIMARY KEY,body TEXT);
           CREATE TABLE IF NOT EXISTS task_reviews(session TEXT,turn INTEGER,review TEXT,PRIMARY KEY(session,turn));
           CREATE TABLE IF NOT EXISTS review_settings(key TEXT PRIMARY KEY,value TEXT);
-          ${consensusSchema}`)
+          ${consensusSchema}
+          ${repairSchema}`)
         return db
       })()
       databases.set(projectId, job)
@@ -198,7 +213,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       coverage:review.coverage?.get(path)?coverageSummary(review.coverage.get(path),rows.filter(row=>row.kind==='added').map(row=>row.newLine)).changed:null}
   }
   function settings(db) {
-    return JSON.parse(db.prepare("SELECT value FROM review_settings WHERE key='automatic'").get()?.value ?? '{"capture":false,"models":false,"limit":3}')
+    return {autoFix:false,...JSON.parse(db.prepare("SELECT value FROM review_settings WHERE key='automatic'").get()?.value ?? '{"capture":false,"models":false,"limit":3}')}
   }
   function describe(review, db) {
     const projected=Map.groupBy(consensus.effective(db,review),finding=>finding.path)
@@ -219,7 +234,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       newDependencies: [...review.index.edges.values()].filter(edge => edge.change === 'added').length,
     }
     return { id: review.id, version: 1, consensus:consensus.summary(db,review), base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
-      task: review.task, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
+      task: review.task, repairSource:review.repair, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
       exactTraces: review.exactTraces, pr: review.pr, metrics, files, automatic: settings(db),
       verdict: JSON.parse(db.prepare('SELECT body FROM approvals WHERE review=?').get(review.id)?.body ?? 'null'),
       history: db.prepare('SELECT r.id,r.created,r.summary, EXISTS(SELECT 1 FROM review_snapshots s WHERE s.id=r.id) AS saved FROM reviews r ORDER BY created DESC LIMIT 50').all().map(row => ({ id: row.id, created: row.created, saved: !!row.saved, ...JSON.parse(row.summary) })),
@@ -279,13 +294,13 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     return fragments
   }
-  async function handle(project, sessionId, input, signal, {deferConsensus=false,evidenceCache=new Map()}={}) {
+  async function handle(project, sessionId, input, signal, {deferConsensus=false,evidenceCache=new Map(),internalRepair=false}={}) {
     if (disposed || !input || typeof input !== 'object') throw new Error('Review unavailable.')
     const db = await database(project.id)
     if (input.action === 'settings') {
       if (typeof input.capture !== 'boolean' || typeof input.models !== 'boolean' ||
           !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10) throw new Error('Invalid automatic review settings.')
-      const value = { capture: input.capture, models: input.capture && input.models, limit: input.limit }
+      const value = { capture: input.capture, models: input.capture && input.models, limit: input.limit,autoFix:input.capture&&input.models&&(input.autoFix??settings(db).autoFix)===true }
       db.prepare("INSERT OR REPLACE INTO review_settings VALUES('automatic',?)").run(JSON.stringify(value))
       return value
     }
@@ -339,14 +354,23 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       const job=jobs.get(consensusKey)
       return job?{status:job.status,error:job.error??null,canCancel:job.status==='running'&&job.sessionId===sessionId}:null
     }
-    if (input.action === 'review-report') return {...consensus.getReport(db,review,input.reportId),job:standaloneConsensus()}
+    if (input.action === 'review-report') return {...consensus.getReport(db,review,input.reportId),job:standaloneConsensus(),repair:repair.view(db,project,review,sessionId,true)}
+    if (input.action === 'repair-report') return repair.view(db,project,review,sessionId,true)
+    if (input.action === 'cancel-repair') {repair.cancel(project,review,sessionId);return {status:'cancelling'}}
+    if (input.action === 'start-repair') {
+      if([...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
+        [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('Wait for the final Code Review before starting repairs.')
+      // A host-owned repair continues while the user views a native Trajectory.
+      void repair.start({db,project,review,sessionId,signal:new AbortController().signal}).catch(()=>{})
+      return repair.view(db,project,review,sessionId)
+    }
     if (input.action === 'start-consensus'||input.action==='cancel-consensus') {
       const previous=jobs.get(consensusKey)
       if (input.action==='cancel-consensus') {
         if(previous?.status!=='running'||previous.sessionId!==sessionId)throw new Error('No cancellable consensus run in this conversation.')
         previous.controller.abort();return {status:'cancelling'}
       }
-      if ([...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
+      if (repair.isRunning(project)||[...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
         [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('A review is already running for this snapshot.')
       if (!nativeReview?.assess) throw new Error('Native peer reviewers are unavailable.')
       const job={sessionId,snapshot:consensusKey,status:'running',controller:new AbortController()}
@@ -447,7 +471,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       const fileCounts=[...Map.groupBy(active,finding=>finding.path)].map(([path,items])=>({path,count:items.length}))
       const lineCounts=[...Map.groupBy(active,finding=>JSON.stringify([finding.path,finding.side,finding.line]))].map(([key,items])=>({key,count:items.length}))
       const job=jobs.get(jobKey(project,review,path))
-      return { ...(file ? details(db,file,review,projected.filter(finding=>finding.path===path)) : { findings:[],checks:[],contextRuns:[] }),graphFindings,fileCounts,lineCounts,consensus:consensus.summary(db,review),consensusJob:standaloneConsensus(),
+      return { ...(file ? details(db,file,review,projected.filter(finding=>finding.path===path)) : { findings:[],checks:[],contextRuns:[] }),graphFindings,fileCounts,lineCounts,consensus:consensus.summary(db,review),consensusJob:standaloneConsensus(),repair:repair.view(db,project,review,sessionId),
         job:job ? { status:job.status,error:job.error??null,canCancel:job.status==='running'&&job.sessionId===sessionId } : null }
     }
     if (!file) throw new Error('File is unavailable in this review.')
@@ -514,7 +538,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (!contents) throw new Error('Source diff unavailable for AI review.')
       const roles=[...new Set(input.roles??[])]
       if (!roles.length||roles.some(role=>!Object.hasOwn(reviewers,role))) throw new Error('Choose reviewer roles.')
-      if (jobs.get(consensusKey)?.status==='running'||previous?.status==='running'||roles.some(role=>runningRoles(db).has([review.id,file.fingerprint,role].join(':'))))
+      if (repair.isRunning(project)||jobs.get(consensusKey)?.status==='running'||previous?.status==='running'||roles.some(role=>runningRoles(db).has([review.id,file.fingerprint,role].join(':'))))
         throw new Error('A selected reviewer is already running for this file.')
       if (!nativeReview) throw new Error('Native Harness review is unavailable.')
       const job={sessionId,snapshot:project.id+':'+review.id,status:'running',controller:new AbortController()}
@@ -522,7 +546,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       // The admitted job belongs to the Harness conversation, not the HTTP
       // request. Navigating to a reviewer's Trajectory must not cancel it.
       job.work=handle(project,sessionId,{...input,action:'reviewers',roles},job.controller.signal).then(result=>{
-        job.status=result.outcomes.some(run=>run.error)||['partial','error','stale'].includes(result.consensus?.status)?'partial':'completed'
+        job.status=result.outcomes.some(run=>run.error)||['partial','error','stale'].includes(result.consensus?.status)||result.repair&&result.repair.status!=='completed'?'partial':'completed'
       },error=>{
         job.status=job.controller.signal.aborted?'aborted':'error'
         job.error=string(error.message,400)
@@ -598,8 +622,14 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
         }))
       } finally { keys.forEach(key=>runningRoles(db).delete(key)) }
       signal.throwIfAborted()
-      if (!deferConsensus) await consensus.run({db,project,review,sessionId,signal,evidenceCache})
-      return { ...details(db, file, review), outcomes, context:dependencyContext.stats,consensus:consensus.summary(db,review) }
+      let repaired
+      if (!deferConsensus) {
+        await consensus.run({db,project,review,sessionId,signal,evidenceCache})
+        if(input.autoFix===true&&!internalRepair&&repair.eligibility(db,review).eligible&&!repair.isRunning(project)&&
+          ![...runningRoles(db)].some(key=>key.startsWith(review.id+':'))) repaired=await repair.start({db,project,review,sessionId,signal})
+      }
+      signal.throwIfAborted()
+      return { ...details(db, file, review), outcomes, context:dependencyContext.stats,consensus:consensus.summary(db,review),...(repaired?{repair:repair.view(db,project,review,sessionId)}:{}) }
     }
     throw new Error('Unknown review action.')
   }
@@ -652,7 +682,10 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
           signal.throwIfAborted()
           await handle(project, task.session_id, { action:'reviewers', id:review.id, path:file.path, roles:Object.keys(reviewers), requirements:task.prompt }, signal,{deferConsensus:true,evidenceCache})
         }
-        if (files.length) await consensus.run({db,project,review,sessionId:task.session_id,signal,evidenceCache})
+        if (files.length) {
+          await consensus.run({db,project,review,sessionId:task.session_id,signal,evidenceCache})
+          if(capture.config.autoFix&&repair.eligibility(db,review).eligible&&!repair.isRunning(project))await repair.start({db,project,review,sessionId:task.session_id,signal})
+        }
       }
     } finally { await cleanup(capture) }
   }
@@ -660,6 +693,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     disposed = true
     for (const controller of building.values()) controller.abort()
     for (const job of jobs.values()) if (job.status==='running') job.controller.abort()
+    await repair.dispose()
     await consensus.dispose()
     await Promise.allSettled([...jobs.values()].map(job=>job.work))
     jobs.clear()
