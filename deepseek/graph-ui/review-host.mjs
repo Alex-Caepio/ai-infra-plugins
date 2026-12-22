@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process'
 import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath, reviewSource, reviewSourceSide } from './review-snapshot.mjs'
 import { coverageSummary, digest, impactGraph, parseCoverage, reviewGraph } from './review-analysis.mjs'
 import { reviewers } from './review-model.mjs'
+import { createReviewConsensus, consensusSchema } from './review-consensus-host.mjs'
 import { collectReviewContext } from './review-context.mjs'
 import { loadPull, publishPull } from './review-github.mjs'
 import { createTaskReplay } from './task-replay.js'
@@ -115,6 +116,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
   }
   const jobKey = (project,review,path) => [project.id,review.id,path].join(':')
   let disposed = false
+  const consensus=createReviewConsensus({nativeReview,launchReviewer,loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal)})
   async function database(projectId) {
     if (!/^[a-f0-9]{16}$/.test(projectId)) throw new Error('Invalid project.')
     if (!databases.has(projectId)) {
@@ -141,7 +143,8 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
           CREATE INDEX IF NOT EXISTS previous_files ON file_versions(path,base,created);
           CREATE TABLE IF NOT EXISTS coverage_records(review TEXT PRIMARY KEY,body TEXT);
           CREATE TABLE IF NOT EXISTS task_reviews(session TEXT,turn INTEGER,review TEXT,PRIMARY KEY(session,turn));
-          CREATE TABLE IF NOT EXISTS review_settings(key TEXT PRIMARY KEY,value TEXT);`)
+          CREATE TABLE IF NOT EXISTS review_settings(key TEXT PRIMARY KEY,value TEXT);
+          ${consensusSchema}`)
         return db
       })()
       databases.set(projectId, job)
@@ -151,10 +154,11 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
   }
   function fileOf(review, path) { return review.byPath.get(path) }
   const sourcesFor = project => resolve(directory, project.id + '-sources')
-  function details(db, file, review) {
+  function details(db, file, review, projected) {
     const decision = db.prepare('SELECT value FROM decisions WHERE fingerprint=?').get(file.fingerprint)?.value ?? 'unreviewed'
-    const findings = db.prepare('SELECT body FROM findings WHERE fingerprint=?').all(file.fingerprint).map(row => JSON.parse(row.body))
-      .filter(finding => !finding.contextReviewId || finding.contextReviewId === review.id)
+    const findings = projected ?? (consensus.latest(db,review)?.applied ? consensus.effective(db,review).filter(finding=>finding.path===file.path) :
+      db.prepare('SELECT body FROM findings WHERE fingerprint=?').all(file.fingerprint).map(row => JSON.parse(row.body))
+        .filter(finding => !finding.contextReviewId || finding.contextReviewId === review.id))
     const contextRuns = db.prepare('SELECT body FROM reviewer_context_runs WHERE review=? AND fingerprint=? ORDER BY role')
       .all(review.id,file.fingerprint).map(row=>JSON.parse(row.body))
     for (const run of contextRuns) {
@@ -184,12 +188,22 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       .map(row => JSON.parse(row.body)).filter(row => row.state !== 'dismissed' &&
         (row.contextReviewId ? row.contextReviewId === previous.review : previous.fingerprint !== file.fingerprint)).slice(0, 20)
   }
+  async function evidenceFor(project,db,review,file,requirements,signal) {
+    if (!file||!Object.hasOwn(review.contents,file.path)) throw new Error('Captured source diff is unavailable for peer review.')
+    const path=file.path, contents=review.contents[path], rows=lineDiff(contents.oldText,contents.newText).rows
+    const dependencyContext=await collectReviewContext(review,file,rows,
+      (side,sourcePath)=>reviewSourceSide(project.root,sourcePath,review,side,signal,sourcesFor(project)),signal)
+    return {path,base:review.base,head:review.head,diff:rows,symbols:file.symbols,dependencyContext,
+      requirements:string(requirements,4000),previousFindings:previousFindings(db,review,file),cycles:review.cycles,
+      coverage:review.coverage?.get(path)?coverageSummary(review.coverage.get(path),rows.filter(row=>row.kind==='added').map(row=>row.newLine)).changed:null}
+  }
   function settings(db) {
     return JSON.parse(db.prepare("SELECT value FROM review_settings WHERE key='automatic'").get()?.value ?? '{"capture":false,"models":false,"limit":3}')
   }
   function describe(review, db) {
+    const projected=Map.groupBy(consensus.effective(db,review),finding=>finding.path)
     const files = review.files.map(file => {
-      const { decision, findings, checks } = details(db, file, review)
+      const { decision, findings, checks } = details(db, file, review, projected.get(file.path)??[])
       const open = findings.filter(f => f.state === 'open')
       return { ...file, decision, priorFindings: previousFindings(db, review, file).length, findings: open.length, highest: [...severity].find(level => open.some(f => f.severity === level)), checks,
         incoming: (review.index.incoming.get(file.path) ?? []).length, outgoing: (review.index.outgoing.get(file.path) ?? []).length }
@@ -204,7 +218,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       findings: files.reduce((total, file) => total + file.findings, 0),
       newDependencies: [...review.index.edges.values()].filter(edge => edge.change === 'added').length,
     }
-    return { id: review.id, version: 1, base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
+    return { id: review.id, version: 1, consensus:consensus.summary(db,review), base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
       task: review.task, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
       exactTraces: review.exactTraces, pr: review.pr, metrics, files, automatic: settings(db),
       verdict: JSON.parse(db.prepare('SELECT body FROM approvals WHERE review=?').get(review.id)?.body ?? 'null'),
@@ -265,7 +279,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     return fragments
   }
-  async function handle(project, sessionId, input, signal) {
+  async function handle(project, sessionId, input, signal, {deferConsensus=false,evidenceCache=new Map()}={}) {
     if (disposed || !input || typeof input !== 'object') throw new Error('Review unavailable.')
     const db = await database(project.id)
     if (input.action === 'settings') {
@@ -320,6 +334,28 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     const review = sessions.get(project.id + ':' + input.id)
     if (!review) throw new Error('Review snapshot expired. Reopen Review Mode.')
     if (input.action === 'summary') return describe(review, db)
+    const consensusKey=project.id+':'+review.id
+    const standaloneConsensus=()=>{
+      const job=jobs.get(consensusKey)
+      return job?{status:job.status,error:job.error??null,canCancel:job.status==='running'&&job.sessionId===sessionId}:null
+    }
+    if (input.action === 'review-report') return {...consensus.getReport(db,review,input.reportId),job:standaloneConsensus()}
+    if (input.action === 'start-consensus'||input.action==='cancel-consensus') {
+      const previous=jobs.get(consensusKey)
+      if (input.action==='cancel-consensus') {
+        if(previous?.status!=='running'||previous.sessionId!==sessionId)throw new Error('No cancellable consensus run in this conversation.')
+        previous.controller.abort();return {status:'cancelling'}
+      }
+      if ([...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
+        [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('A review is already running for this snapshot.')
+      if (!nativeReview?.assess) throw new Error('Native peer reviewers are unavailable.')
+      const job={sessionId,snapshot:consensusKey,status:'running',controller:new AbortController()}
+      jobs.set(consensusKey,job)
+      job.work=consensus.run({db,project,review,sessionId,signal:job.controller.signal}).then(report=>{job.status=report.status},error=>{
+        job.status=job.controller.signal.aborted?'aborted':'error';job.error=string(error.message,400)
+      })
+      return {status:job.status}
+    }
     if (input.action === 'coverage') {
       if (review.task && !review.versions) throw new Error('Import coverage against a captured source snapshot.')
       review.coverage = new Map()
@@ -389,9 +425,10 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       const visible = new Set(impact.nodes.map(node => node.path))
       const sitesFor = map => impact.nodes.flatMap(node => (map.get(node.path) ?? []).filter(site => visible.has(site.target))).slice(0, 3000)
       const { all, methodSites, ...result } = impact
+      const open=Map.groupBy(consensus.effective(db,review).filter(finding=>finding.state==='open'),finding=>finding.path)
       return { ...result, nodes: result.nodes.map(node => {
         const f = fileOf(review, node.path)
-        return { ...node, status: f?.status ?? 'affected', findings: f ? details(db, f, review).findings.filter(f => f.state === 'open').length : 0 }
+        return { ...node, status: f?.status ?? 'affected', findings: open.get(node.path)?.length??0 }
       }), sites: methodSites ? {
         before: methodSites.before.filter(site=>visible.has(site.source)&&visible.has(site.target)).slice(0,3000),
         after: methodSites.after.filter(site=>visible.has(site.source)&&visible.has(site.target)).slice(0,3000),
@@ -404,15 +441,13 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     if (input.action === 'review-progress') {
       if (!file && !reviewPath(path)) throw new Error('File is unavailable in this review.')
-      const graphFindings = db.prepare("SELECT body FROM findings WHERE json_extract(body,'$.contextReviewId')=? AND json_extract(body,'$.state')='open'").all(review.id)
-        .map(row=>JSON.parse(row.body)).filter(finding=>finding.native?.childSessionId)
-        .map(({id,path,side,line,role,related,title})=>({id,path,side,line,role,related,title}))
-      const fileCounts = db.prepare(`SELECT v.path,count(*) AS count FROM file_versions v JOIN findings f ON f.fingerprint=v.fingerprint
-        WHERE v.review=? AND json_extract(f.body,'$.state')='open'
-          AND (json_extract(f.body,'$.contextReviewId') IS NULL OR json_extract(f.body,'$.contextReviewId')=v.review)
-        GROUP BY v.path`).all(review.id)
+      const projected=consensus.effective(db,review)
+      const active=projected.filter(finding=>finding.state==='open')
+      const graphFindings=active.filter(finding=>finding.native?.childSessionId).map(({id,path,side,line,role,related,title,consensus})=>({id,path,side,line,role,related,title,consensus}))
+      const fileCounts=[...Map.groupBy(active,finding=>finding.path)].map(([path,items])=>({path,count:items.length}))
+      const lineCounts=[...Map.groupBy(active,finding=>JSON.stringify([finding.path,finding.side,finding.line]))].map(([key,items])=>({key,count:items.length}))
       const job=jobs.get(jobKey(project,review,path))
-      return { ...(file ? details(db,file,review) : { findings:[],checks:[],contextRuns:[] }),graphFindings,fileCounts,
+      return { ...(file ? details(db,file,review,projected.filter(finding=>finding.path===path)) : { findings:[],checks:[],contextRuns:[] }),graphFindings,fileCounts,lineCounts,consensus:consensus.summary(db,review),consensusJob:standaloneConsensus(),
         job:job ? { status:job.status,error:job.error??null,canCancel:job.status==='running'&&job.sessionId===sessionId } : null }
     }
     if (!file) throw new Error('File is unavailable in this review.')
@@ -458,10 +493,17 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       return details(db, file, review)
     }
     if (input.action === 'finding') {
-      const existing = details(db, file, review).findings.find(f => f.id === input.finding)
+      const raw=consensus.raw(db,review), existing=raw.find(finding=>finding.id===input.finding&&finding.path===path)
       if (!existing || !states.includes(input.state)) throw new Error('Invalid finding decision.')
-      db.prepare('UPDATE findings SET body=? WHERE id=?').run(JSON.stringify({ ...existing, state: input.state, updatedAt: Date.now() }), existing.id)
-      return details(db, file, review)
+      const report=consensus.latest(db,review)
+      const group=report?.applied?report.groups.find(group=>group.primary===existing.id):null
+      const ids=new Set(group?.members??[existing.id]), save=db.prepare('UPDATE findings SET body=? WHERE id=?')
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const finding of raw.filter(finding=>ids.has(finding.id))) save.run(JSON.stringify({...finding,state:input.state,updatedAt:Date.now()}),finding.id)
+        db.exec('COMMIT')
+      } catch(error) { db.exec('ROLLBACK');throw error }
+      return details(db,file,review)
     }
     if (input.action === 'start-reviewers' || input.action === 'cancel-reviewers') {
       const key=jobKey(project,review,path), previous=jobs.get(key)
@@ -472,7 +514,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (!contents) throw new Error('Source diff unavailable for AI review.')
       const roles=[...new Set(input.roles??[])]
       if (!roles.length||roles.some(role=>!Object.hasOwn(reviewers,role))) throw new Error('Choose reviewer roles.')
-      if (previous?.status==='running'||roles.some(role=>runningRoles(db).has([review.id,file.fingerprint,role].join(':'))))
+      if (jobs.get(consensusKey)?.status==='running'||previous?.status==='running'||roles.some(role=>runningRoles(db).has([review.id,file.fingerprint,role].join(':'))))
         throw new Error('A selected reviewer is already running for this file.')
       if (!nativeReview) throw new Error('Native Harness review is unavailable.')
       const job={sessionId,snapshot:project.id+':'+review.id,status:'running',controller:new AbortController()}
@@ -480,7 +522,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       // The admitted job belongs to the Harness conversation, not the HTTP
       // request. Navigating to a reviewer's Trajectory must not cancel it.
       job.work=handle(project,sessionId,{...input,action:'reviewers',roles},job.controller.signal).then(result=>{
-        job.status=result.outcomes.some(run=>run.error)?'partial':'completed'
+        job.status=result.outcomes.some(run=>run.error)||['partial','error','stale'].includes(result.consensus?.status)?'partial':'completed'
       },error=>{
         job.status=job.controller.signal.aborted?'aborted':'error'
         job.error=string(error.message,400)
@@ -491,13 +533,9 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (!contents) throw new Error('Source diff unavailable for AI review.')
       const roles = [...new Set(input.roles ?? [])]
       if (!roles.length || roles.some(role => !Object.hasOwn(reviewers, role))) throw new Error('Choose reviewer roles.')
-      const diff = rows.filter(row => row.kind !== 'context')
-      const dependencyContext = await collectReviewContext(review,file,rows,
-        (side, sourcePath)=>reviewSourceSide(project.root,sourcePath,review,side,signal,sourcesFor(project)),signal)
-      const evidence = { path, base:review.base, head:review.head, diff:rows, symbols:file.symbols,
-        dependencyContext, requirements:string(input.requirements,4000), previousFindings:previousFindings(db,review,file),
-        cycles:review.cycles, coverage:review.coverage?.get(path) ?
-          coverageSummary(review.coverage.get(path),diff.filter(row=>row.kind==='added').map(row=>row.newLine)).changed : null }
+      const evidence=await evidenceFor(project,db,review,file,input.requirements,signal)
+      evidenceCache.set(path,evidence)
+      const dependencyContext=evidence.dependencyContext
       // A reference can only point into a captured source range supplied to
       // the selected reviewer. Never persist an invented dependency citation.
       const sourceNodes = new Map()
@@ -524,6 +562,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       const keys = roles.map(role=>[review.id,file.fingerprint,role].join(':'))
       if (keys.some(key=>runningRoles(db).has(key))) throw new Error('A selected reviewer is already running for this file.')
       keys.forEach(key=>runningRoles(db).add(key))
+      consensus.invalidate(db,review)
       let outcomes
       try {
         outcomes = await Promise.all(roles.map(async (role,index) => {
@@ -545,6 +584,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
                 const finding = normalizeFinding(item,file,rows,role)
                 if (!finding) return { accepted:false,reason:'A finding must cite a changed source line and include title, explanation and severity.' }
                 const id = digest([finding.id,review.id])
+                consensus.invalidate(db,review)
                 saveFinding(db,{...finding,id,contextReviewId:review.id,related:relatedReferences(item),native})
                 found.add(id); save({count:found.size})
                 return {accepted:true,id}
@@ -558,7 +598,8 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
         }))
       } finally { keys.forEach(key=>runningRoles(db).delete(key)) }
       signal.throwIfAborted()
-      return { ...details(db, file, review), outcomes, context:dependencyContext.stats }
+      if (!deferConsensus) await consensus.run({db,project,review,sessionId,signal,evidenceCache})
+      return { ...details(db, file, review), outcomes, context:dependencyContext.stats,consensus:consensus.summary(db,review) }
     }
     throw new Error('Unknown review action.')
   }
@@ -606,10 +647,12 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (capture.config.models) {
         const files = [...review.files].filter(file => file.diffAvailable)
           .sort((a,b) => (review.index.incoming.get(b.path)?.length ?? 0) - (review.index.incoming.get(a.path)?.length ?? 0))
+        const evidenceCache=new Map()
         for (const file of files.slice(0, capture.config.limit)) {
           signal.throwIfAborted()
-          await handle(project, task.session_id, { action:'reviewers', id:review.id, path:file.path, roles:Object.keys(reviewers), requirements:task.prompt }, signal)
+          await handle(project, task.session_id, { action:'reviewers', id:review.id, path:file.path, roles:Object.keys(reviewers), requirements:task.prompt }, signal,{deferConsensus:true,evidenceCache})
         }
+        if (files.length) await consensus.run({db,project,review,sessionId:task.session_id,signal,evidenceCache})
       }
     } finally { await cleanup(capture) }
   }
@@ -617,6 +660,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     disposed = true
     for (const controller of building.values()) controller.abort()
     for (const job of jobs.values()) if (job.status==='running') job.controller.abort()
+    await consensus.dispose()
     await Promise.allSettled([...jobs.values()].map(job=>job.work))
     jobs.clear()
     for (const capture of taskCaptures.values()) await cleanup(capture)

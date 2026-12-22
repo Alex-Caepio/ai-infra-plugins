@@ -106,10 +106,10 @@ export function packReviewRecords(records, envelope, budget) {
   return groups
 }
 
-export function observationsOf(result) {
-  if (!result || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.observations) || !Array.isArray(result.findings))
+export function observationsOf(result, itemsKey = 'findings') {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.observations) || !Array.isArray(result[itemsKey]))
     throw new Error('Reviewer did not return dependency observations.')
-  const findings = findList(result.findings)
+  const findings = findList(result[itemsKey])
   // Summaries, unlike input source, are deliberately compact so evidence
   // from every batch can be synthesized recursively within the context limit.
   const notes = result.observations.filter(value => typeof value === 'string').map(value => value.slice(0, 1200))
