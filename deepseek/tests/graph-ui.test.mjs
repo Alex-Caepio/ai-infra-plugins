@@ -135,6 +135,8 @@ test('embedded Graph Map forwards only its configured project API', () => {
   assert.equal(graphApiPath('GET', base + '/task', id), true)
   assert.equal(graphApiPath('GET', base + '/tasks', id), true)
   assert.equal(graphApiPath('GET', base + '/task-actions', id), true)
+  assert.equal(graphApiPath('POST', base + '/review', id), true)
+  assert.equal(graphApiPath('GET', base + '/review', id), false)
   assert.equal(graphApiPath('GET', base + '/agent-report', id), true)
   assert.equal(graphApiPath('POST', base + '/agent-report', id), false)
   assert.equal(graphApiPath('GET', base + '/live-events', id), true)

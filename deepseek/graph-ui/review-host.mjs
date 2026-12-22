@@ -1,0 +1,559 @@
+import { constants } from 'node:fs'
+import { mkdir, open, realpath, rm } from 'node:fs/promises'
+import { join, relative, isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { gzip, gunzip } from 'node:zlib'
+import { promisify } from 'node:util'
+import { execFile } from 'node:child_process'
+import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath, reviewSource, reviewSourceSide } from './review-snapshot.mjs'
+import { coverageSummary, digest, impactGraph, parseCoverage, reviewGraph } from './review-analysis.mjs'
+import { reviewWithModel, reviewers } from './review-model.mjs'
+import { collectReviewContext } from './review-context.mjs'
+import { loadPull, publishPull } from './review-github.mjs'
+import { createTaskReplay } from './task-replay.js'
+import { evaluateGraph } from './graph-eval.mjs'
+import { queryCodeIndex } from './code-index.mjs'
+
+const compress = promisify(gzip), decompress = promisify(gunzip), exec = promisify(execFile)
+const storageMax = 48 * 1024 * 1024
+const stateDirectory = () => join(process.env.GRAPH_MAP_STATE || join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'graph-map'), 'code-review')
+const severity = new Set(['critical', 'high', 'medium', 'low', 'suggestion'])
+const states = ['open', 'resolved', 'dismissed']
+const decisions = ['unreviewed', 'reviewed', 'needs-changes', 'skipped']
+const string = (value, max = 500) => typeof value === 'string' ? value.trim().slice(0, max) : ''
+const lineNumber = value => Number.isSafeInteger(value) && value >= 1
+const localPath = (root, path) => {
+  const local = isAbsolute(path ?? '') ? relative(root, path) : path
+  return reviewPath(local) ? local : null
+}
+const checkId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+
+async function coverageRead(root, path) {
+  if (!reviewPath(path)) throw new Error('Choose a project-relative coverage report.')
+  const file = resolve(root, path)
+  if (await realpath(file) !== file) throw new Error('Coverage report must be a regular project file.')
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error('Coverage report is too large or unavailable.')
+    const text = await handle.readFile('utf8')
+    return parseCoverage(text)
+  } finally { await handle.close() }
+}
+
+function reviewTask({ comparison, batches, report, task, step }) {
+  if (!comparison?.available) throw new Error('No recorded task graph is available.')
+  let before = comparison.before, after = comparison.after
+  if (step != null) {
+    const replay = createTaskReplay(comparison, batches)
+    if (!Number.isSafeInteger(step) || step < 1 || step >= replay.last) throw new Error('Invalid Replay step.')
+    const frame = replay.seek(step)
+    before = frame.previous; after = frame.current; batches = [frame.batch]
+  }
+  const changedPaths = new Set(), beforeFiles = new Set(before.files), afterFiles = new Set(after.files)
+  for (const path of before.files) if (!afterFiles.has(path)) changedPaths.add(path)
+  for (const path of after.files) if (!beforeFiles.has(path)) changedPaths.add(path)
+  for (const batch of batches) {
+    for (const site of batch.dependency_changes?.sites ?? []) changedPaths.add(site.source_file)
+    for (const path of [...(batch.dependency_changes?.files_added ?? []), ...(batch.dependency_changes?.files_removed ?? [])]) changedPaths.add(path)
+  }
+  const provenance = new Map()
+  for (const action of report?.steps ?? []) {
+    if (!action.mutated) continue
+    for (const path of action.files ?? []) {
+      if (step != null && !action.links?.some(link => link.batchId === batches[0]?.id)) continue
+      changedPaths.add(path)
+      if (!provenance.has(path)) provenance.set(path, [])
+      provenance.get(path).push({ callId: action.callId, seq: action.seq, sessionId: task.session_id, links: action.links ?? [] })
+    }
+  }
+  const id = digest([task.session_id, task.turn_seq, comparison.from_id, comparison.through_id, step, before, after])
+  const files = [...changedPaths].filter(reviewPath).sort().map(path => ({
+    path, status: !beforeFiles.has(path) && afterFiles.has(path) ? 'added' : beforeFiles.has(path) && !afterFiles.has(path) ? 'removed' : 'modified',
+    fingerprint: digest([id, path]), additions: null, deletions: null, symbols: [], diffAvailable: false, provenance: provenance.get(path) ?? [],
+  }))
+  return { id, version: 1, task: { session_id: task.session_id, turn_seq: task.turn_seq, turn_number: task.turn_number, prompt: task.prompt, status: task.status },
+    step, batchCount: comparison.through_id === comparison.from_id ? 0 : (step == null ? batches.length : null),
+    requirements: report?.scenarios?.flatMap(scenario => scenario.checks.map(check => ({ ...check, scenario: scenario.id }))) ?? [],
+    evals: report?.evals ?? [], exactTraces: report?.exactTraces ?? [],
+    files, contents: {}, before, after, batches, complete: comparison.dependency_history_complete === true,
+    cycles: evaluateGraph({ before, after, complete: comparison.dependency_history_complete === true }),
+  }
+}
+function normalizeFinding(input, file, rows, role, manual = false) {
+  const { side, line } = input ?? {}
+  if (!severity.has(input?.severity) || !['before', 'after'].includes(side) || !lineNumber(line) ||
+      !rows.some(row => row[side === 'before' ? 'oldLine' : 'newLine'] === line && (manual || row.kind !== 'context'))) return null
+  const title = string(input.title, 180), explanation = string(input.explanation, 3000)
+  if (!title || !explanation) return null
+  const finding = { path: file.path, fingerprint: file.fingerprint, side, line, severity: input.severity, title, explanation,
+    confidence: manual ? 'human' : ['high', 'medium', 'low'].includes(input.confidence) ? input.confidence : 'low',
+    fix: string(input.fix, 1500), verification: string(input.verification, 1200), role }
+  return { ...finding, id: digest([file.fingerprint, role, side, line, title]), state: 'open', createdAt: Date.now() }
+}
+
+function metrics(flows) {
+  const times = flows.map(flow => flow.trace.duration_ms).filter(Number.isFinite).sort((a, b) => a - b)
+  const n = times.length
+  return { samples: flows.length, medianMs: n ? (times[Math.floor((n - 1) / 2)] + times[Math.floor(n / 2)]) / 2 : null,
+    p95Ms: n ? times[Math.ceil(n * .95) - 1] : null,
+    errors: flows.reduce((sum, flow) => sum + flow.trace.errors, 0),
+    sql: flows.reduce((sum, flow) => sum + flow.nodes.filter(node => node.kind === 'database').length, 0) / flows.length,
+    http: flows.reduce((sum, flow) => sum + flow.nodes.filter(node => ['SERVER', 'CLIENT'].includes(node.runtime?.span_kind) && node.kind !== 'database').length, 0) / flows.length,
+    slow: flows.flatMap(flow => flow.nodes.map(node => ({ path: node.path ?? node.file, line: node.line, name: node.name, durationMs: node.runtime?.duration_ms })))
+      .filter(node => Number.isFinite(node.durationMs)).sort((a, b) => b.durationMs - a.durationMs).slice(0, 10),
+  }
+}
+
+export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, directory = stateDirectory() }) {
+  const sessions = new Map(), databases = new Map(), building = new Map(), taskCaptures = new Map()
+  let disposed = false
+  async function database(projectId) {
+    if (!/^[a-f0-9]{16}$/.test(projectId)) throw new Error('Invalid project.')
+    if (!databases.has(projectId)) {
+      const job = (async () => {
+        await mkdir(directory, { recursive: true, mode: 0o700 })
+        const path = join(directory, projectId + '.sqlite')
+        const fd = await open(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
+        try { if (!(await fd.stat()).isFile()) throw new Error('Review storage unavailable.') } finally { await fd.close() }
+        const db = new DatabaseSync(path)
+        db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=1000;
+          CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, created INTEGER, summary TEXT);
+          CREATE TABLE IF NOT EXISTS decisions(fingerprint TEXT PRIMARY KEY, value TEXT, updated INTEGER);
+          CREATE TABLE IF NOT EXISTS findings(id TEXT PRIMARY KEY, fingerprint TEXT, body TEXT);
+          CREATE INDEX IF NOT EXISTS finding_file ON findings(fingerprint);
+          CREATE TABLE IF NOT EXISTS requirements(review TEXT,id TEXT,body TEXT,PRIMARY KEY(review,id));
+          CREATE TABLE IF NOT EXISTS measurements(review TEXT,side TEXT,body TEXT,PRIMARY KEY(review,side));
+          CREATE TABLE IF NOT EXISTS reviewer_runs(fingerprint TEXT,role TEXT,updated INTEGER,PRIMARY KEY(fingerprint,role));
+          CREATE TABLE IF NOT EXISTS reviewer_context_runs(review TEXT,fingerprint TEXT,role TEXT,updated INTEGER,body TEXT,
+            PRIMARY KEY(review,fingerprint,role));
+          CREATE TABLE IF NOT EXISTS approvals(review TEXT PRIMARY KEY,body TEXT);
+          CREATE TABLE IF NOT EXISTS review_snapshots(id TEXT PRIMARY KEY, data BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS file_versions(review TEXT,path TEXT,fingerprint TEXT,base TEXT,created INTEGER,PRIMARY KEY(review,path));
+          CREATE INDEX IF NOT EXISTS previous_files ON file_versions(path,base,created);
+          CREATE TABLE IF NOT EXISTS coverage_records(review TEXT PRIMARY KEY,body TEXT);
+          CREATE TABLE IF NOT EXISTS task_reviews(session TEXT,turn INTEGER,review TEXT,PRIMARY KEY(session,turn));
+          CREATE TABLE IF NOT EXISTS review_settings(key TEXT PRIMARY KEY,value TEXT);`)
+        return db
+      })()
+      databases.set(projectId, job)
+      job.catch(() => databases.delete(projectId))
+    }
+    return databases.get(projectId)
+  }
+  function fileOf(review, path) { return review.byPath.get(path) }
+  const sourcesFor = project => resolve(directory, project.id + '-sources')
+  function details(db, file, review) {
+    const decision = db.prepare('SELECT value FROM decisions WHERE fingerprint=?').get(file.fingerprint)?.value ?? 'unreviewed'
+    const findings = db.prepare('SELECT body FROM findings WHERE fingerprint=?').all(file.fingerprint).map(row => JSON.parse(row.body))
+      .filter(finding => !finding.contextReviewId || finding.contextReviewId === review.id)
+    const contextRuns = db.prepare('SELECT body FROM reviewer_context_runs WHERE review=? AND fingerprint=? ORDER BY role')
+      .all(review.id,file.fingerprint).map(row=>JSON.parse(row.body))
+    const checks = contextRuns.filter(run=>!run.error && !run.partial).map(run=>run.role)
+    const legacyChecks = db.prepare('SELECT role FROM reviewer_runs WHERE fingerprint=? ORDER BY role').all(file.fingerprint)
+      .map(row=>row.role).filter(role=>!contextRuns.some(run=>run.role===role))
+    return { decision, findings, checks, contextRuns, legacyChecks }
+  }
+  function saveFinding(db, finding) {
+    const existing = db.prepare('SELECT body FROM findings WHERE id=?').get(finding.id)
+    if (existing) finding = { ...finding, state: JSON.parse(existing.body).state }
+    db.prepare('INSERT INTO findings VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body')
+      .run(finding.id, finding.fingerprint, JSON.stringify(finding))
+    return finding
+  }
+  function previousFindings(db, review, file) {
+    const base = review.base ?? 'task:' + review.task?.session_id + ':' + review.task?.turn_seq
+    const previous = db.prepare(`SELECT fingerprint,review FROM file_versions WHERE path=? AND base=? AND review!=?
+      AND created < coalesce((SELECT created FROM file_versions WHERE review=? AND path=?), 9223372036854775807)
+      ORDER BY created DESC LIMIT 1`).get(file.path, base, review.id, review.id, file.path)
+    if (!previous) return []
+    return db.prepare('SELECT body FROM findings WHERE fingerprint=?').all(previous.fingerprint)
+      .map(row => JSON.parse(row.body)).filter(row => row.state !== 'dismissed' &&
+        (row.contextReviewId ? row.contextReviewId === previous.review : previous.fingerprint !== file.fingerprint)).slice(0, 20)
+  }
+  function settings(db) {
+    return JSON.parse(db.prepare("SELECT value FROM review_settings WHERE key='automatic'").get()?.value ?? '{"capture":false,"models":false,"limit":3}')
+  }
+  function describe(review, db) {
+    const files = review.files.map(file => {
+      const { decision, findings, checks } = details(db, file, review)
+      const open = findings.filter(f => f.state === 'open')
+      return { ...file, decision, priorFindings: previousFindings(db, review, file).length, findings: open.length, highest: [...severity].find(level => open.some(f => f.severity === level)), checks,
+        incoming: (review.index.incoming.get(file.path) ?? []).length, outgoing: (review.index.outgoing.get(file.path) ?? []).length }
+    }).sort((a, b) => Number(a.decision === 'reviewed') - Number(b.decision === 'reviewed') || b.findings - a.findings ||
+      b.incoming - a.incoming || a.path.localeCompare(b.path))
+    const metrics = {
+      files: files.length, reviewed: files.filter(file => file.decision === 'reviewed').length,
+      additions: files.reduce((total, file) => total + (file.additions ?? 0), 0),
+      deletions: files.reduce((total, file) => total + (file.deletions ?? 0), 0),
+      unknownDiffs: files.filter(file => !file.diffAvailable).length,
+      symbols: files.reduce((total, file) => total + file.symbols.length, 0),
+      findings: files.reduce((total, file) => total + file.findings, 0),
+      newDependencies: [...review.index.edges.values()].filter(edge => edge.change === 'added').length,
+    }
+    return { id: review.id, version: 1, base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
+      task: review.task, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
+      exactTraces: review.exactTraces, pr: review.pr, metrics, files, automatic: settings(db),
+      verdict: JSON.parse(db.prepare('SELECT body FROM approvals WHERE review=?').get(review.id)?.body ?? 'null'),
+      history: db.prepare('SELECT r.id,r.created,r.summary, EXISTS(SELECT 1 FROM review_snapshots s WHERE s.id=r.id) AS saved FROM reviews r ORDER BY created DESC LIMIT 50').all().map(row => ({ id: row.id, created: row.created, saved: !!row.saved, ...JSON.parse(row.summary) })),
+      customRequirements: db.prepare('SELECT body FROM requirements WHERE review=?').all(review.id).map(row => JSON.parse(row.body)),
+      measurements: Object.fromEntries(db.prepare('SELECT side,body FROM measurements WHERE review=?').all(review.id).map(row => [row.side, JSON.parse(row.body)])),
+    }
+  }
+  async function remember(review, project, db, save = true) {
+    if (save && !db.prepare('SELECT 1 FROM review_snapshots WHERE id=?').get(review.id)) {
+      // Only a captured comparison is persisted. Review status and coverage
+      // live separately so the immutable source/graph can be reopened later.
+      const doc = JSON.stringify({ ...review, versions: review.versions && {
+        before: [...review.versions.before], after: [...review.versions.after],
+      } })
+      if (Buffer.byteLength(doc) <= 144 * 1024 * 1024) {
+        const data = await compress(doc, { level: 3 })
+        if (data.length <= storageMax) db.prepare('INSERT OR IGNORE INTO review_snapshots VALUES(?,?)').run(review.id, data)
+      }
+    }
+    const coverage = db.prepare('SELECT body FROM coverage_records WHERE review=?').get(review.id)
+    if (coverage) review.coverage = new Map(JSON.parse(coverage.body).map(([path, value]) => [path, { lines: new Map(value.lines), branches: new Map(value.branches) }]))
+
+    review.index = reviewGraph(review.before, review.after)
+    review.byPath = new Map(review.files.map(file => [file.path, file]))
+    review.siteBefore = Map.groupBy(review.index.sites.before, edge => edge.source)
+    review.siteAfter = Map.groupBy(review.index.sites.after, edge => edge.source)
+    const key = project.id + ':' + review.id
+    sessions.set(key, review)
+    while (sessions.size > 4) sessions.delete(sessions.keys().next().value)
+    db.prepare('INSERT OR IGNORE INTO reviews VALUES(?,?,?)').run(review.id, Date.now(), JSON.stringify({
+      base: review.base ?? 'task', head: review.head ?? 'task', files: review.files.length, task: review.task?.turn_seq,
+    }))
+    const version = db.prepare('INSERT OR IGNORE INTO file_versions VALUES(?,?,?,?,?)')
+    const stamp = Date.now()
+    const base = review.base ?? 'task:' + review.task?.session_id + ':' + review.task?.turn_seq
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const file of review.files) version.run(review.id, file.path, file.fingerprint, base, stamp)
+      db.exec('COMMIT')
+    } catch (error) { db.exec('ROLLBACK'); throw error }
+    return describe(review, db)
+  }
+  async function taskFragments(project, review, path, signal) {
+    const fragments = []
+    for (const batch of review.batches ?? []) {
+      for (const [site, edge] of (batch.dependency_changes?.sites ?? []).entries()) {
+        if (edge.source_file !== path && edge.target_file !== path) continue
+        if (fragments.length >= 12) return fragments
+        const result = await queryCodeIndex(project, { mode: 'snapshot', batch: batch.id, site }, signal)
+        if (result.available) fragments.push({ batch: batch.id, site, edge, ...result })
+      }
+    }
+    return fragments
+  }
+  async function handle(project, sessionId, input, signal) {
+    if (disposed || !input || typeof input !== 'object') throw new Error('Review unavailable.')
+    const db = await database(project.id)
+    if (input.action === 'settings') {
+      if (typeof input.capture !== 'boolean' || typeof input.models !== 'boolean' ||
+          !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10) throw new Error('Invalid automatic review settings.')
+      const value = { capture: input.capture, models: input.capture && input.models, limit: input.limit }
+      db.prepare("INSERT OR REPLACE INTO review_settings VALUES('automatic',?)").run(JSON.stringify(value))
+      return value
+    }
+    if (input.action === 'history') return { history: db.prepare('SELECT r.id,r.created,r.summary, EXISTS(SELECT 1 FROM review_snapshots s WHERE s.id=r.id) AS saved FROM reviews r ORDER BY created DESC LIMIT 50').all().map(row => ({ id:row.id, created:row.created, saved:!!row.saved, ...JSON.parse(row.summary) })) }
+    if (input.action === 'restore') {
+      if (!checkId(input.id)) throw new Error('Invalid review identity.')
+      const stored = db.prepare('SELECT data FROM review_snapshots WHERE id=?').get(input.id)
+      if (!stored) throw new Error('Saved review snapshot is unavailable.')
+      const data = JSON.parse((await decompress(stored.data, { maxOutputLength: 144 * 1024 * 1024 })).toString())
+      if (data.versions) data.versions = { before: new Map(data.versions.before), after: new Map(data.versions.after) }
+      return remember(data, project, db, false)
+    }
+    if (input.action === 'open') {
+      if (input.task && input.step == null) {
+        const observed = await taskFor(project, sessionId, input.task, signal)
+        const taskReview = db.prepare('SELECT review FROM task_reviews WHERE session=? AND turn=?').get(observed.task.session_id, observed.task.turn_seq)
+        if (taskReview) return handle(project, sessionId, { action:'restore', id:taskReview.review }, signal)
+      }
+      let pr
+      if (input.pull != null) pr = await loadPull(project.root, input.pull, signal)
+      const key = JSON.stringify([project.id, input.task, input.step, pr?.mergeBase ?? input.base, pr?.head ?? input.head, pr?.number])
+      if (building.has(key)) throw new Error('Review is already being prepared.')
+      const controller = new AbortController()
+      const control = AbortSignal.any([signal, controller.signal])
+      building.set(key, controller)
+      try {
+        const review = input.task
+          ? reviewTask({ ...await taskFor(project, sessionId, input.task, control), step: input.step })
+          : await buildReviewSnapshot({ root: project.root, binary, base: pr?.mergeBase ?? input.base ?? 'HEAD', head: pr?.head ?? input.head ?? 'work', sourceDirectory:sourcesFor(project) }, control)
+        control.throwIfAborted()
+        if (pr) {
+          review.pr = pr
+          // Only comments for this exact head have a current line anchor.
+          for (const comment of pr.comments) {
+            const file = review.files.find(file => file.path === comment.path)
+            if (!file || comment.commit !== pr.head || !lineNumber(comment.line) || !review.contents[file.path]) continue
+            const finding = normalizeFinding({ ...comment, title: 'GitHub · ' + comment.author, explanation: comment.body, severity: 'medium' },
+              file, lineDiff(review.contents[file.path].oldText, review.contents[file.path].newText).rows, 'github-' + comment.id, true)
+            if (finding) saveFinding(db, finding)
+          }
+        }
+        return await remember(review, project, db)
+      } finally { building.delete(key) }
+    }
+    if (!checkId(input.id)) throw new Error('Invalid review identity.')
+    const review = sessions.get(project.id + ':' + input.id)
+    if (!review) throw new Error('Review snapshot expired. Reopen Review Mode.')
+    if (input.action === 'summary') return describe(review, db)
+    if (input.action === 'coverage') {
+      if (review.task && !review.versions) throw new Error('Import coverage against a captured source snapshot.')
+      review.coverage = new Map()
+      for (const [path, record] of await coverageRead(project.root, input.path)) {
+        const local = localPath(project.root, path)
+        if (local) review.coverage.set(local, record)
+      }
+      const body = JSON.stringify([...review.coverage].map(([path, value]) => [path, { lines: [...value.lines], branches: [...value.branches] }]))
+      if (body.length <= 16 * 1024 * 1024) db.prepare('INSERT OR REPLACE INTO coverage_records VALUES(?,?)').run(review.id, body)
+      return { imported: review.coverage.size }
+    }
+    if (input.action === 'measure') {
+      if (!['before', 'after'].includes(input.side) || !Array.isArray(input.traces) || input.traces.length < 1 || input.traces.length > 30 ||
+          input.traces.some(id => !/^[a-f0-9]{32}$/.test(id))) throw new Error('Select between 1 and 30 runtime traces.')
+      const flows = []
+      for (const id of new Set(input.traces)) {
+        const flow = await runtimeTraces.flow(project.id, id)
+        if (!flow?.available || !flow.runtime || flow.truncated) throw new Error('A selected runtime trace is incomplete.')
+        flows.push(flow)
+      }
+      if (new Set(flows.map(flow => flow.request.route)).size !== 1) throw new Error('Choose repeats of the same request.')
+      const value = { route: flows[0].request.route, traceIds: [...new Set(input.traces)], ...metrics(flows), at: Date.now() }
+      const other = JSON.parse(db.prepare('SELECT body FROM measurements WHERE review=? AND side!=?').get(review.id, input.side)?.body ?? 'null')
+      if (other && (other.route !== value.route || other.traceIds.some(id => value.traceIds.includes(id)))) throw new Error('The baseline and comparison must use distinct traces of the same request.')
+      db.prepare('INSERT OR REPLACE INTO measurements VALUES(?,?,?)').run(review.id, input.side, JSON.stringify(value))
+      return describe(review, db)
+    }
+    if (input.action === 'requirement') {
+      const title = string(input.title, 400), path = string(input.path, 2048), status = input.status
+      if (!title || !fileOf(review, path) || !['unknown', 'pass', 'fail'].includes(status)) throw new Error('Invalid requirement.')
+      const id = digest([title, path])
+      db.prepare('INSERT OR REPLACE INTO requirements VALUES(?,?,?)').run(review.id, id, JSON.stringify({ id, title, path, status, evidence: string(input.evidence, 1000) }))
+      return describe(review, db)
+    }
+    if (input.action === 'verdict') {
+      if (!['approved', 'needs-changes', 'unrated'].includes(input.verdict)) throw new Error('Invalid review verdict.')
+      const value = { status: input.verdict, at: Date.now() }
+      db.prepare('INSERT OR REPLACE INTO approvals VALUES(?,?)').run(review.id, JSON.stringify(value))
+      return describe(review, db)
+    }
+    if (input.action === 'publish') {
+      if (!review.pr || !['COMMENT', 'APPROVE', 'REQUEST_CHANGES'].includes(input.event)) throw new Error('Open a GitHub pull request first.')
+      const summary = describe(review, db)
+      const comments = []
+      if (input.includeFindings === true) for (const file of review.files) {
+        const diff = review.contents[file.path]
+        if (!diff) continue
+        const rows = lineDiff(diff.oldText, diff.newText).rows
+        for (const finding of details(db, file, review).findings) {
+          if (finding.state !== 'open' || finding.role.startsWith('github-') || !rows.some(row =>
+            row.kind !== 'context' && row[finding.side === 'before' ? 'oldLine' : 'newLine'] === finding.line)) continue
+          comments.push({ path: file.path, side: finding.side, line: finding.line, body: finding.title + '\n\n' + finding.explanation })
+        }
+      }
+      return publishPull(project.root, review.pr, { event: input.event, body: 'Graph Map review · ' + summary.metrics.reviewed + '/' + summary.metrics.files +
+        ' files reviewed, ' + summary.metrics.findings + ' open findings.\n\n' + string(input.body, 3000), comments: comments.slice(0, 30) }, signal)
+    }
+    const path = input.path, file = fileOf(review, path)
+    if (input.action === 'impact') {
+      if (!reviewPath(path) || !file && !review.before.files.includes(path) && !review.after.files.includes(path)) throw new Error('File is unavailable in this review.')
+      const side = ['before', 'after', 'changes'].includes(input.side) ? input.side : 'changes'
+      const depth = Math.max(1, Math.min(20, Number(input.depth) || 2))
+      const offset = Math.max(0, Math.min(100000, Math.floor(Number(input.offset) || 0)))
+      const method = input.symbol ? file?.symbols.find(symbol => symbol.before?.id === input.symbol || symbol.after?.id === input.symbol) : null
+      if (input.symbol && !method) throw new Error('Method is unavailable in this review.')
+      const impact = impactGraph(review, path, side, depth, 60, offset, method)
+      const visible = new Set(impact.nodes.map(node => node.path))
+      const sitesFor = map => impact.nodes.flatMap(node => (map.get(node.path) ?? []).filter(site => visible.has(site.target))).slice(0, 3000)
+      const { all, methodSites, ...result } = impact
+      return { ...result, nodes: result.nodes.map(node => {
+        const f = fileOf(review, node.path)
+        return { ...node, status: f?.status ?? 'affected', findings: f ? details(db, f, review).findings.filter(f => f.state === 'open').length : 0 }
+      }), sites: methodSites ? {
+        before: methodSites.before.filter(site=>visible.has(site.source)&&visible.has(site.target)).slice(0,3000),
+        after: methodSites.after.filter(site=>visible.has(site.source)&&visible.has(site.target)).slice(0,3000),
+      } : { before: sitesFor(review.siteBefore), after: sitesFor(review.siteAfter) } }
+    }
+    if (input.action === 'file' && !file && reviewPath(path)) {
+      const contents = await reviewSource(project.root, path, review, signal, sourcesFor(project))
+      return { path, status: 'affected', diff: contents && lineDiff(contents.oldText, contents.newText), diffAvailable: !!contents,
+        symbols: [], findings: [], checks: [], fragments: review.task && !contents ? await taskFragments(project, review, path, signal) : [] }
+    }
+    if (!file) throw new Error('File is unavailable in this review.')
+    const contents = Object.hasOwn(review.contents, path) ? review.contents[path] : null
+    const rows = contents ? lineDiff(contents.oldText, contents.newText).rows : []
+    if (input.action === 'origin') {
+      if (!['before','after'].includes(input.side) || !lineNumber(input.line)) throw new Error('Invalid source line.')
+      if (review.task) return { provenance: file.provenance ?? [], context: 'Recorded file mutations for this task. Exact line authorship is unavailable.' }
+      const row = rows.find(row=>row[input.side==='before'?'oldLine':'newLine']===input.line)
+      if (!row) return { context:'No source record for this line.' }
+      let ref = input.side === 'before' ? review.base : review.head
+      let line = input.line
+      if (ref === 'work') {
+        if (row.kind !== 'context' || row.oldText !== undefined) return { context:'Uncommitted line in the captured working tree.' }
+        ref = review.base; line = row.oldLine
+      }
+      if (!/^[a-f0-9]{40,64}$/.test(ref) || !lineNumber(line)) return { context:'Git line origin unavailable.' }
+      try {
+        const {stdout}=await exec('git',['--no-replace-objects','-c','core.fsmonitor=false','blame','--line-porcelain','-L',line+','+line,ref,'--',path],
+          {cwd:project.root,signal,timeout:10000,maxBuffer:64000,env:{PATH:process.env.PATH,HOME:process.env.HOME,LANG:'C',GIT_OPTIONAL_LOCKS:'0'}})
+        const commit = stdout.split(' ')[0]
+        if (!/^[a-f0-9]{40,64}$/.test(commit)) return { context:'Git line origin unavailable.' }
+        const field = name => stdout.split('\n').find(row=>row.startsWith(name+' '))?.slice(name.length+1)
+        return { commit, author:field('author'), summary:field('summary'), at:Number(field('author-time'))*1000,
+          context:review.head==='work' && input.side==='after'?'Unchanged line traced to the selected base.':'Git blame at the selected revision.' }
+      } catch { signal.throwIfAborted(); return { context:'Git line origin unavailable.' } }
+    }
+    if (input.action === 'file') {
+      const diff = contents ? lineDiff(contents.oldText, contents.newText, { ignoreWhitespace: input.whitespace === true }) : null
+      const cov = coverageSummary(review.coverage?.get(path), rows.filter(r => r.kind === 'added').map(r => r.newLine),
+        (review.after.symbols ?? []).filter(s => s.path === path && ['method', 'function', 'constructor'].includes(s.kind)))
+      return { ...file, ...details(db, file, review), previousFindings: previousFindings(db, review, file), diff, coverage: cov, fragments: review.task && !contents ? await taskFragments(project, review, path, signal) : [] }
+    }
+    if (input.action === 'mark') {
+      if (!decisions.includes(input.decision)) throw new Error('Invalid file decision.')
+      db.prepare('INSERT OR REPLACE INTO decisions VALUES(?,?,?)').run(file.fingerprint, input.decision, Date.now())
+      return describe(review, db)
+    }
+    if (input.action === 'note') {
+      const finding = normalizeFinding(input, file, rows, 'human', true)
+      if (!finding) throw new Error('Choose a valid source line and describe the finding.')
+      saveFinding(db, finding)
+      return details(db, file, review)
+    }
+    if (input.action === 'finding') {
+      const existing = details(db, file, review).findings.find(f => f.id === input.finding)
+      if (!existing || !states.includes(input.state)) throw new Error('Invalid finding decision.')
+      db.prepare('UPDATE findings SET body=? WHERE id=?').run(JSON.stringify({ ...existing, state: input.state, updatedAt: Date.now() }), existing.id)
+      return details(db, file, review)
+    }
+    if (input.action === 'reviewers') {
+      if (!contents) throw new Error('Source diff unavailable for AI review.')
+      const roles = [...new Set(input.roles ?? [])]
+      if (!roles.length || roles.some(role => !Object.hasOwn(reviewers, role))) throw new Error('Choose reviewer roles.')
+      const diff = rows.filter(row => row.kind !== 'context')
+      const dependencyContext = await collectReviewContext(review,file,rows,
+        (side, sourcePath)=>reviewSourceSide(project.root,sourcePath,review,side,signal,sourcesFor(project)),signal)
+      const evidence = { path, base:review.base, head:review.head, diff:rows, symbols:file.symbols,
+        dependencyContext, requirements:string(input.requirements,4000), previousFindings:previousFindings(db,review,file),
+        cycles:review.cycles, coverage:review.coverage?.get(path) ?
+          coverageSummary(review.coverage.get(path),diff.filter(row=>row.kind==='added').map(row=>row.newLine)).changed : null }
+      // A reference can only point into a captured source range supplied to
+      // the selected reviewer. Never persist an invented dependency citation.
+      const sourceNodes = new Map()
+      for (const phase of dependencyContext.phases) sourceNodes.set(phase.phase, Map.groupBy(
+        phase.nodes.filter(node=>node.source), node=>node.path))
+      function relatedReferences(item) {
+        const references = []
+        const seen = new Set()
+        if (!Array.isArray(item.related)) return references
+        for (const ref of item.related.slice(0,30)) {
+          if (!['before','after'].includes(ref?.side) || !reviewPath(ref.path) || !lineNumber(ref.line)) continue
+          const candidates = sourceNodes.get(ref.side)?.get(ref.path) ?? []
+          const matches = candidates.filter(node=>(!ref.symbolId||node.symbolId===ref.symbolId) &&
+            ref.line>=node.source.firstLine && ref.line<=node.source.lastLine)
+          const node = matches.sort((a,b)=>(a.source.lastLine-a.source.firstLine)-(b.source.lastLine-b.source.firstLine))[0]
+          if (!node) continue
+          const key = JSON.stringify([ref.side,ref.path,ref.line])
+          if (seen.has(key)) continue
+          seen.add(key)
+          references.push({ path:ref.path, side:ref.side, line:ref.line, symbol:node.name })
+        }
+        return references
+      }
+      const outcomes = []
+      for (const role of roles) {
+        let outcome
+        try {
+          const result = await reviewWithModel(ctx, project, sessionId, role, evidence, signal)
+          const findings = result.findings.flatMap(item=>{
+            const finding = normalizeFinding(item,file,rows,role)
+            if (!finding) return []
+            return [{ ...finding, id:digest([finding.id,review.id]), contextReviewId:review.id,
+              related:relatedReferences(item) }]
+          })
+          for (const finding of findings) saveFinding(db,finding)
+          outcome = { role,count:findings.length,reported:result.findings.length,
+            partial:!dependencyContext.stats.complete, context:dependencyContext.stats,
+            requests:result.requests,sourceBatches:result.sourceBatches,synthesisPasses:result.synthesisPasses }
+        } catch (error) {
+          signal.throwIfAborted()
+          outcome = { role,error:'Reviewer could not complete dependency analysis.',partial:true,context:dependencyContext.stats }
+          // No successful completion marker is written when any source or
+          // synthesis request fails. An earlier finding remains in history.
+        }
+        db.prepare('INSERT OR REPLACE INTO reviewer_context_runs VALUES(?,?,?,?,?)')
+          .run(review.id,file.fingerprint,role,Date.now(),JSON.stringify(outcome))
+        outcomes.push(outcome)
+      }
+      return { ...details(db, file, review), outcomes, context:dependencyContext.stats }
+    }
+    throw new Error('Unknown review action.')
+  }
+  const taskKey = (project, sessionId, turn) => project.id + ':' + sessionId + ':' + turn
+  async function cleanup(capture) {
+    for (const snapshot of [capture?.baseline, capture?.terminal]) if (snapshot?.directory) await rm(snapshot.directory, { recursive:true, force:true })
+  }
+  async function beginTask(project, sessionId, turn, signal) {
+    if (disposed || !project?.id) return
+    const db = await database(project.id), config = settings(db)
+    if (!config.capture) return
+    const key = taskKey(project, sessionId, turn)
+    if (taskCaptures.has(key)) return
+    const baseline = await captureReviewWorkspace(project.root, signal)
+    taskCaptures.set(key, { baseline, config })
+  }
+  async function checkpointTask(project, sessionId, turn, signal) {
+    if (!project?.id) return
+    const capture = taskCaptures.get(taskKey(project, sessionId, turn))
+    if (!capture) return
+    const terminal = await captureReviewWorkspace(project.root, signal)
+    if (capture.terminal) await rm(capture.terminal.directory, { recursive:true, force:true })
+    capture.terminal = terminal
+  }
+  async function finishTask(project, task, report, signal) {
+    const key = taskKey(project, task.session_id, task.turn_number)
+    const capture = taskCaptures.get(key)
+    if (!capture) return
+    taskCaptures.delete(key)
+    try {
+      if (!capture.terminal || task.status !== 'completed') return
+      const db = await database(project.id)
+      const review = await buildReviewSnapshot({ root:project.root, binary, base:'HEAD', head:'work',
+        baseline:capture.baseline, terminal:capture.terminal, sourceDirectory:sourcesFor(project) }, signal)
+      review.id = digest([review.id, task.session_id, task.turn_seq])
+      review.task = { session_id:task.session_id, turn_seq:task.turn_seq, turn_number:task.turn_number, prompt:task.prompt, status:task.status }
+      review.requirements = report?.scenarios?.flatMap(s => s.checks) ?? []
+      review.evals = report?.evals ?? []
+      review.exactTraces = report?.exactTraces ?? []
+      review.complete = review.complete && !report?.tree?.running
+      for (const file of review.files) file.provenance = (report?.steps ?? []).filter(step => step.mutated && step.files?.includes(file.path) && step.callId)
+        .map(step => ({ callId:step.callId, seq:step.seq, sessionId:task.session_id, links:step.links }))
+      await remember(review, project, db)
+      db.prepare('INSERT OR REPLACE INTO task_reviews VALUES(?,?,?)').run(task.session_id, task.turn_seq, review.id)
+      if (capture.config.models) {
+        const files = [...review.files].filter(file => file.diffAvailable)
+          .sort((a,b) => (review.index.incoming.get(b.path)?.length ?? 0) - (review.index.incoming.get(a.path)?.length ?? 0))
+        for (const file of files.slice(0, capture.config.limit)) {
+          signal.throwIfAborted()
+          await handle(project, task.session_id, { action:'reviewers', id:review.id, path:file.path, roles:Object.keys(reviewers), requirements:task.prompt }, signal)
+        }
+      }
+    } finally { await cleanup(capture) }
+  }
+  return { handle, beginTask, checkpointTask, finishTask, async dispose() {
+    disposed = true
+    for (const controller of building.values()) controller.abort()
+    for (const capture of taskCaptures.values()) await cleanup(capture)
+    taskCaptures.clear()
+    sessions.clear()
+    for (const handle of databases.values()) (await handle.catch(() => null))?.close()
+    databases.clear()
+  } }
+}

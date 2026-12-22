@@ -39,7 +39,7 @@ test('a portable bundle can run from a directory containing spaces', async t => 
   assert.ok(existsSync(join(folder, 'graph-ui/live-graph.js')))
   assert.ok(existsSync(join(folder, 'graph-ui/task-history.js')))
   assert.ok(existsSync(join(folder, 'graph-ui/task-replay.js')))
-  for (const file of ['code-view.js', 'code-view.css', 'code-links.js', 'code-inspector.js', 'code-inspector.css', 'code-index.mjs', 'inline-code.js', 'inline-network.js', 'inline-code.css',
+  for (const file of ['review-mode.js', 'review-mode.css', 'review-host.mjs', 'review-snapshot.mjs', 'review-analysis.mjs', 'review-context.mjs', 'review-model.mjs', 'review-github.mjs', 'code-view.js', 'code-view.css', 'code-links.js', 'code-inspector.js', 'code-inspector.css', 'code-index.mjs', 'inline-code.js', 'inline-network.js', 'inline-code.css',
     'agent-steps.mjs', 'agent-report.mjs', 'graph-eval.mjs', 'agent-trace.js', 'agent-trace.css',
     'agent-store.mjs', 'agent-quality.mjs', 'agent-signals.mjs', 'agent-scenarios.mjs', 'run-scenario.mjs',
     'agent-tree.mjs', 'agent-tree.js', 'agent-tree.css', 'agent-evaluations.js', 'agent-correlation.mjs', 'telemetry-test.cjs',

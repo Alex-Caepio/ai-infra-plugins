@@ -4,6 +4,7 @@ import { mountInlineCode } from './inline-code.js'
 import { openBatchCode, openCodeView, projectReader, setCodeDialogHandler, showWorkingSource } from './code-view.js'
 import { showTaskHistory } from './task-history.js'
 import { graphJson, graphMermaid, graphSvg, graphPng } from './graph-export.js'
+import { mountReviewMode } from './review-mode.js'
 import { mountRequestFlow } from './request-flow.js'
 
 const scope = /\/sessions\/([^/]+)\/projects\/([a-f0-9]{16})\//.exec(location.pathname)
@@ -92,8 +93,9 @@ function openCode(item) {
   openCodeView(codeContext, filter)
 }
 
-let requestFlow, requestFlowButton
+let requestFlow, requestFlowButton, reviewMode, reviewButton
 function openRequestFlow(item) {
+  reviewMode?.close()
   const key = item ? selectionKey(item, 'from') || item.file || '' : ''
   const route = /^sem:route:(.+)$/.exec(key)
   const filter = route ? { q: route[1] } : key && !/^(?:sem:|layer:)/.test(key) ? { scope: key } : {}
@@ -175,6 +177,7 @@ function contextMenu() {
     button('Open in graph', semanticAction('open'), 'button graph-workbench-menu-item'),
     button('Find usages', semanticAction('usages'), 'button graph-workbench-menu-item'),
     button('Analyze impact', semanticAction('blast'), 'button graph-workbench-menu-item'),
+    button('Review changes', closeThen(item => { requestFlow?.close(); reviewMode?.open({ path: sourceLocation(item, 'from')?.file ?? selectionKey(item) }); reviewButton?.setAttribute('aria-pressed', 'true') }), 'button graph-workbench-menu-item'),
     button('Find circular dependencies', semanticAction('cycles'), 'button graph-workbench-menu-item'),
     button('Suggest refactoring', closeThen(item => analyze('refactor', item)), 'button graph-workbench-menu-item'),
     button('Ask agent in Chat', closeThen(askAgent), 'button graph-workbench-menu-item'),
@@ -272,6 +275,7 @@ export function mountWorkbench() {
   const openHistory = (focus, trace = false) => showTaskHistory({
     dialog, request: graphRequest, graphPath, sessionId, projectId, focus, trace,
     openRequest: document.getElementById('graph-map')?.open ? traceId => {
+      reviewMode?.close()
       requestFlow?.open({ traceId })
       requestFlowButton?.setAttribute('aria-pressed', 'true')
     } : undefined,
@@ -281,14 +285,37 @@ export function mountWorkbench() {
   const mapBody = document.querySelector('#graph-map .graph-map-body')
   if (mapBody) {
     requestFlow = mountRequestFlow({ container: mapBody, get, request: graphRequest, openSource: location => showWorkingSource(location, get) })
+    reviewMode = mountReviewMode({ container: mapBody, get, request: graphRequest, sessionId, projectId,
+      openHistory: () => openHistory(),
+      openRequest: traceId => { reviewMode.close(); requestFlow.open(traceId ? { traceId } : {}); requestFlowButton?.setAttribute('aria-pressed', 'true') },
+      locateNative: async path => { reviewMode.close(); await graph.graph_workbench_action('reset', 'overview'); await graph.graph_workbench_action('open', path) },
+    })
+    reviewButton = button('Review', () => {
+      if (reviewMode.active) reviewMode.close()
+      else { requestFlow.close(); reviewMode.open(); reviewButton.setAttribute('aria-pressed', 'true') }
+    })
+    reviewButton.setAttribute('aria-pressed', 'false')
+    mapBody.addEventListener('review-mode-closed', () => reviewButton.setAttribute('aria-pressed', 'false'))
+    document.querySelector('.standalone-toolbar')?.append(button('Code Review', () => {
+      const win = dialog('Code Review')
+      win.element.classList.add('review-standalone-dialog')
+      const standalone = mountReviewMode({ container: win.body, get, request: graphRequest, sessionId, projectId,
+        openHistory: () => { win.close(); openHistory() },
+        openRequest: () => { win.close(); notice('Open the Graph Map and switch to Request Flow.') },
+        locateNative: () => { win.close(); document.getElementById('graph-view')?.click() },
+      })
+      win.element.addEventListener('close', () => standalone.close(), { once: true })
+      win.body.addEventListener('review-mode-closed', () => win.close(), { once: true })
+      standalone.open()
+    }))
     requestFlowButton = button('Request Flow', () => requestFlow.active ? requestFlow.close() : openRequestFlow())
     requestFlowButton.setAttribute('aria-pressed', 'false')
     mapBody.addEventListener('request-flow-closed', () => requestFlowButton.setAttribute('aria-pressed', 'false'))
-    document.getElementById('graph-map-lens-tabs')?.addEventListener('click', () => requestFlow.close(), true)
-    document.getElementById('graph-map')?.addEventListener('close', () => requestFlow.close())
+    document.getElementById('graph-map-lens-tabs')?.addEventListener('click', () => { requestFlow.close(); reviewMode.close() }, true)
+    document.getElementById('graph-map')?.addEventListener('close', () => { requestFlow.close(); reviewMode.close() })
   }
   group.append(traceButton(), button('Code View', () => openCode()))
-  if (requestFlowButton) group.append(requestFlowButton)
+  if (requestFlowButton) group.append(requestFlowButton, reviewButton)
   group.append(button('Refresh view', () => graph.graph_workbench_action('refresh', 'view')), button('AI architecture', () => analyze('architecture')), button('Compare Git', compareRevisions), button('Task history', () => openHistory()), button('Views', namedViews), exportSelect, status)
   bar.append(group)
   contextMenu()
