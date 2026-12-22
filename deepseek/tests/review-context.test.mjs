@@ -6,8 +6,24 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { collectReviewContext, reachableReviewFiles } from '../graph-ui/review-context.mjs'
-import { packReviewRecords, reviewWithModel } from '../graph-ui/review-model.mjs'
+import { createReviewPages } from '../graph-ui/review-native.mjs'
 import { createCodeReview } from '../graph-ui/review-host.mjs'
+
+
+function fixtureNative(ctx) {
+  return { async run({role,evidence,signal,onFinding,onProgress}) {
+    const childSessionId='fixture-'+role
+    onProgress({status:'running',childSessionId,runId:'run-'+role})
+    const prepared=await ctx.get('llm').prepareCall()
+    let findings=[]
+    for await(const chunk of prepared.stream({messages:[{content:[{text:JSON.stringify(evidence)}]}]})) {
+      signal.throwIfAborted()
+      if(chunk.type==='block-end')findings=JSON.parse(chunk.block.text)
+    }
+    for(const item of findings)onFinding(item,{childSessionId,callId:'fixture-call'})
+    return {requests:1,sourceBatches:1,synthesisPasses:0,reported:findings.length,childSessionId,runId:'run-'+role}
+  } }
+}
 
 const signal = AbortSignal.timeout(90000)
 const binary = join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')
@@ -76,15 +92,13 @@ test('large review sends every source and edge in bounded requests and synthesiz
   const dependencyContext=await collectReviewContext(review,file,diff,async(side,path)=>texts.get(path),signal)
   const evidence={path:file.path,base:'base',head:'head',diff,dependencyContext,symbols:file.symbols}
   const sent=[]
-  const ctx={get:name=>name==='llm'?{async prepareCall(){return {config:{},context:{contextWindow:12000},async *stream(options){
-    const value=JSON.parse(options.messages[0].content[0].text)
-    sent.push(value)
-    assert.ok(Buffer.byteLength(JSON.stringify(value))<=7500,'context payload exceeded the conservative budget')
-    const result={observations:['Observed actual records in batch '+value.batch],findings:[]}
-    yield {type:'block-end',index:0,block:{type:'text',text:JSON.stringify(result)}}
-    yield {type:'finish',reason:{kind:'stop'}}
-  }}}}:undefined}
-  const result=await reviewWithModel(ctx,{modelSelection:{provider:'fixture',model:'fixture'}},'session','logic',evidence,signal)
+  const pages=createReviewPages(evidence,7500,()=>({accepted:true}),()=>{})
+  for(let page=pages.context('context');!page.complete;page=pages.context('context')) {
+    sent.push(page)
+    assert.ok(Buffer.byteLength(JSON.stringify(page))<=7500,'context payload exceeded the conservative budget')
+    pages.report(page.page,{observations:['Observed actual records in batch '+page.batch],findings:[]},'report')
+  }
+  const result=pages.result()
   assert.ok(result.sourceBatches>2)
   assert.ok(result.synthesisPasses>=1)
   assert.equal(result.requests,sent.length)
@@ -119,12 +133,12 @@ test('real Graph Map review restores full transitive source from captured revisi
     yield {type:'finish',reason:{kind:'stop'}}
   }}}}:undefined}
   const directory=join(dir,'state')
-  let service=createCodeReview({ctx,binary,runtimeTraces:{},directory})
+  let service=createCodeReview({ctx,nativeReview:fixtureNative(ctx),binary,runtimeTraces:{},directory})
   t.after(async()=>{await service.dispose();await rm(dir,{recursive:true,force:true})})
   const first=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
   await service.dispose()
   await writeFile(join(root,'caller25.js'),"export function caller25(){return 'checkout-mutated'}\n")
-  service=createCodeReview({ctx,binary,runtimeTraces:{},directory})
+  service=createCodeReview({ctx,nativeReview:fixtureNative(ctx),binary,runtimeTraces:{},directory})
   await service.handle(project,'session',{action:'restore',id:first.id},signal)
   const review=await service.handle(project,'session',{action:'reviewers',id:first.id,path:'main.js',roles:['logic']},signal)
   assert.equal(received.length,1)
@@ -161,7 +175,7 @@ test('automatic task review uses dependency source captured at the dirty task bo
     received.push(JSON.parse(options.messages[0].content[0].text))
     yield {type:'block-end',index:0,block:{type:'text',text:'[]'}};yield {type:'finish',reason:{kind:'stop'}}
   }}}}:undefined}
-  const service=createCodeReview({ctx,binary,runtimeTraces:{},taskFor:async()=>({task}),directory:join(dir,'state')})
+  const service=createCodeReview({ctx,nativeReview:fixtureNative(ctx),binary,runtimeTraces:{},taskFor:async()=>({task}),directory:join(dir,'state')})
   t.after(async()=>{await service.dispose();await rm(dir,{recursive:true,force:true})})
   await service.handle(project,'session',{action:'settings',capture:true,models:true,limit:1},signal)
   await writeFile(join(root,'b.js'),"import { a } from './a.js'\nexport function b(){return a()+27}\n")

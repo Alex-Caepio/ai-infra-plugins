@@ -21,6 +21,7 @@ import { queryCodeIndex } from './code-index.mjs'
 import { createRuntimeTraceRegistry } from './runtime-traces.mjs'
 import { createTelemetryLauncher } from './telemetry-launch.mjs'
 import { createCodeReview } from './review-host.mjs'
+import { createNativeReviewers } from './review-native.mjs'
 
 export const GRAPH_ROUTE = '/ai-infra/graph-map'
 const ASSETS = new Map([
@@ -328,7 +329,13 @@ export function mountGraphView(ctx, { binary, assets }) {
     },
   })
   const telemetryLauncher = createTelemetryLauncher()
-  const codeReview = createCodeReview({ ctx, binary, runtimeTraces, async taskFor(project, sessionId, identity, signal) {
+  const nativeReview = createNativeReviewers(ctx)
+  const codeReview = createCodeReview({ ctx, binary, runtimeTraces, nativeReview,
+    async launchReviewer({ project, sessionId, review, childId, signal }, start) {
+      const task = review.task?.session_id === sessionId ? review.task : null
+      const owner = task ?? (await conversationTasks(ctx,sessionId,project.root,signal)).at(-1)
+      return tree.launchReviewer({project,parentSessionId:sessionId,turnSeq:owner?.turn_seq,childId},start)
+    }, async taskFor(project, sessionId, identity, signal) {
     if (!validSessionId(identity?.session_id) || !Number.isSafeInteger(identity?.turn_seq) || identity.turn_seq < 0)
       throw new Error('Invalid task identity.')
     const origin = await backend.start(project.root)
@@ -872,6 +879,7 @@ export function mountGraphView(ctx, { binary, assets }) {
   function logCheckpoint(error) { if (!lifetime.signal.aborted) ctx.logger.warn('Graph Map task checkpoint:', error.message) }
   const stopTaskStarting = ctx.on?.('agent/pre-step', async ({ agent, turn, signal }, next) => {
     const decision = await next()
+    if (nativeReview.isReviewer(agent.session)) return decision
     const key = taskKey(agent.id, turn)
     if (decision.kind !== 'enter' || startedTasks.has(key)) return decision
     startedTasks.add(key)
@@ -883,6 +891,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     return decision
   }, { global: true })
   const stopTaskStopping = ctx.on?.('agent/turn-stopping', async ({ agent, turn, signal }) => {
+    if (nativeReview.isReviewer(agent.session)) return
     const control = AbortSignal.any([lifetime.signal, signal].filter(Boolean))
     try {
       await Promise.all([captureTask(agent.id, { time: Date.now(), data: { turn, reason: { kind: 'stopping' } } }, control),
@@ -903,6 +912,7 @@ export function mountGraphView(ctx, { binary, assets }) {
       taskProjects.set(taskKey(session.id, event.data.turn), project)
       activeProjects.set(session.id, project)
       tree.observe(session.id, event)
+      if (nativeReview.isReviewer(session)) { taskProjects.delete(taskKey(session.id,event.data.turn)); return }
       const active = liveActivity.get(session.id), key = taskKey(session.id, event.data.turn)
       const task = { session_id: session.id, turn_seq: event.seq, started_at: new Date(event.time).toISOString() }
       captures.set(key, project.then(async resolved => {
@@ -923,6 +933,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     if (event.type === 'workspace-root/change') { activeProjects.delete(session.id); return }
     if (event.type !== 'turn/end') return
     activeProjects.delete(session.id)
+    if (nativeReview.isReviewer(session)) return
     // Also covers aborted or failed turns that skipped turn-stopping.
     const key = taskKey(session.id, event.data.turn)
     const done = captureTask(session.id, event, lifetime.signal).then(async captured => {
@@ -989,6 +1000,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     clearTimeout(grace)
     lifetime.abort()
     await Promise.allSettled([...finalizing])
+    await nativeReview.dispose()
     await tree.dispose()
     await journal.dispose()
     liveActivity.clear(); liveSubscribers.clear()

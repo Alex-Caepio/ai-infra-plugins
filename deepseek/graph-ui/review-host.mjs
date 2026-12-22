@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath, reviewSource, reviewSourceSide } from './review-snapshot.mjs'
 import { coverageSummary, digest, impactGraph, parseCoverage, reviewGraph } from './review-analysis.mjs'
-import { reviewWithModel, reviewers } from './review-model.mjs'
+import { reviewers } from './review-model.mjs'
 import { collectReviewContext } from './review-context.mjs'
 import { loadPull, publishPull } from './review-github.mjs'
 import { createTaskReplay } from './task-replay.js'
@@ -106,8 +106,14 @@ function metrics(flows) {
   }
 }
 
-export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, directory = stateDirectory() }) {
+export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeReview, launchReviewer, directory = stateDirectory() }) {
   const sessions = new Map(), databases = new Map(), building = new Map(), taskCaptures = new Map()
+  const runningReviewers = new WeakMap(), jobs = new Map()
+  function runningRoles(db) {
+    if (!runningReviewers.has(db)) runningReviewers.set(db,new Set())
+    return runningReviewers.get(db)
+  }
+  const jobKey = (project,review,path) => [project.id,review.id,path].join(':')
   let disposed = false
   async function database(projectId) {
     if (!/^[a-f0-9]{16}$/.test(projectId)) throw new Error('Invalid project.')
@@ -123,6 +129,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
           CREATE TABLE IF NOT EXISTS decisions(fingerprint TEXT PRIMARY KEY, value TEXT, updated INTEGER);
           CREATE TABLE IF NOT EXISTS findings(id TEXT PRIMARY KEY, fingerprint TEXT, body TEXT);
           CREATE INDEX IF NOT EXISTS finding_file ON findings(fingerprint);
+          CREATE INDEX IF NOT EXISTS finding_review ON findings(json_extract(body,'$.contextReviewId'),json_extract(body,'$.state'));
           CREATE TABLE IF NOT EXISTS requirements(review TEXT,id TEXT,body TEXT,PRIMARY KEY(review,id));
           CREATE TABLE IF NOT EXISTS measurements(review TEXT,side TEXT,body TEXT,PRIMARY KEY(review,side));
           CREATE TABLE IF NOT EXISTS reviewer_runs(fingerprint TEXT,role TEXT,updated INTEGER,PRIMARY KEY(fingerprint,role));
@@ -150,6 +157,11 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
       .filter(finding => !finding.contextReviewId || finding.contextReviewId === review.id)
     const contextRuns = db.prepare('SELECT body FROM reviewer_context_runs WHERE review=? AND fingerprint=? ORDER BY role')
       .all(review.id,file.fingerprint).map(row=>JSON.parse(row.body))
+    for (const run of contextRuns) {
+      if (['starting','running'].includes(run.status) && !runningRoles(db).has([review.id,file.fingerprint,run.role].join(':'))) {
+        run.status = 'interrupted'; run.error = 'Reviewer was interrupted.'; run.partial = true
+      }
+    }
     const checks = contextRuns.filter(run=>!run.error && !run.partial).map(run=>run.role)
     const legacyChecks = db.prepare('SELECT role FROM reviewer_runs WHERE fingerprint=? ORDER BY role').all(file.fingerprint)
       .map(row=>row.role).filter(role=>!contextRuns.some(run=>run.role===role))
@@ -222,7 +234,12 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
     review.siteAfter = Map.groupBy(review.index.sites.after, edge => edge.source)
     const key = project.id + ':' + review.id
     sessions.set(key, review)
-    while (sessions.size > 4) sessions.delete(sessions.keys().next().value)
+    while (sessions.size > 4) {
+      const evictable=[...sessions.keys()].find(candidate=>candidate!==key&&![...jobs.values()].some(job=>job.snapshot===candidate&&job.status==='running'))
+      if (!evictable) break
+      sessions.delete(evictable)
+      for (const [id,job] of jobs) if (job.snapshot===evictable&&job.status!=='running') jobs.delete(id)
+    }
     db.prepare('INSERT OR IGNORE INTO reviews VALUES(?,?,?)').run(review.id, Date.now(), JSON.stringify({
       base: review.base ?? 'task', head: review.head ?? 'task', files: review.files.length, task: review.task?.turn_seq,
     }))
@@ -385,6 +402,19 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
       return { path, status: 'affected', diff: contents && lineDiff(contents.oldText, contents.newText), diffAvailable: !!contents,
         symbols: [], findings: [], checks: [], fragments: review.task && !contents ? await taskFragments(project, review, path, signal) : [] }
     }
+    if (input.action === 'review-progress') {
+      if (!file && !reviewPath(path)) throw new Error('File is unavailable in this review.')
+      const graphFindings = db.prepare("SELECT body FROM findings WHERE json_extract(body,'$.contextReviewId')=? AND json_extract(body,'$.state')='open'").all(review.id)
+        .map(row=>JSON.parse(row.body)).filter(finding=>finding.native?.childSessionId)
+        .map(({id,path,side,line,role,related,title})=>({id,path,side,line,role,related,title}))
+      const fileCounts = db.prepare(`SELECT v.path,count(*) AS count FROM file_versions v JOIN findings f ON f.fingerprint=v.fingerprint
+        WHERE v.review=? AND json_extract(f.body,'$.state')='open'
+          AND (json_extract(f.body,'$.contextReviewId') IS NULL OR json_extract(f.body,'$.contextReviewId')=v.review)
+        GROUP BY v.path`).all(review.id)
+      const job=jobs.get(jobKey(project,review,path))
+      return { ...(file ? details(db,file,review) : { findings:[],checks:[],contextRuns:[] }),graphFindings,fileCounts,
+        job:job ? { status:job.status,error:job.error??null,canCancel:job.status==='running'&&job.sessionId===sessionId } : null }
+    }
     if (!file) throw new Error('File is unavailable in this review.')
     const contents = Object.hasOwn(review.contents, path) ? review.contents[path] : null
     const rows = contents ? lineDiff(contents.oldText, contents.newText).rows : []
@@ -433,6 +463,30 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
       db.prepare('UPDATE findings SET body=? WHERE id=?').run(JSON.stringify({ ...existing, state: input.state, updatedAt: Date.now() }), existing.id)
       return details(db, file, review)
     }
+    if (input.action === 'start-reviewers' || input.action === 'cancel-reviewers') {
+      const key=jobKey(project,review,path), previous=jobs.get(key)
+      if (input.action==='cancel-reviewers') {
+        if (previous?.status!=='running'||previous.sessionId!==sessionId) throw new Error('No cancellable review in this conversation.')
+        previous.controller.abort();return {status:'cancelling'}
+      }
+      if (!contents) throw new Error('Source diff unavailable for AI review.')
+      const roles=[...new Set(input.roles??[])]
+      if (!roles.length||roles.some(role=>!Object.hasOwn(reviewers,role))) throw new Error('Choose reviewer roles.')
+      if (previous?.status==='running'||roles.some(role=>runningRoles(db).has([review.id,file.fingerprint,role].join(':'))))
+        throw new Error('A selected reviewer is already running for this file.')
+      if (!nativeReview) throw new Error('Native Harness review is unavailable.')
+      const job={sessionId,snapshot:project.id+':'+review.id,status:'running',controller:new AbortController()}
+      jobs.set(key,job)
+      // The admitted job belongs to the Harness conversation, not the HTTP
+      // request. Navigating to a reviewer's Trajectory must not cancel it.
+      job.work=handle(project,sessionId,{...input,action:'reviewers',roles},job.controller.signal).then(result=>{
+        job.status=result.outcomes.some(run=>run.error)?'partial':'completed'
+      },error=>{
+        job.status=job.controller.signal.aborted?'aborted':'error'
+        job.error=string(error.message,400)
+      })
+      return {status:job.status}
+    }
     if (input.action === 'reviewers') {
       if (!contents) throw new Error('Source diff unavailable for AI review.')
       const roles = [...new Set(input.roles ?? [])]
@@ -467,31 +521,43 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
         }
         return references
       }
-      const outcomes = []
-      for (const role of roles) {
-        let outcome
-        try {
-          const result = await reviewWithModel(ctx, project, sessionId, role, evidence, signal)
-          const findings = result.findings.flatMap(item=>{
-            const finding = normalizeFinding(item,file,rows,role)
-            if (!finding) return []
-            return [{ ...finding, id:digest([finding.id,review.id]), contextReviewId:review.id,
-              related:relatedReferences(item) }]
-          })
-          for (const finding of findings) saveFinding(db,finding)
-          outcome = { role,count:findings.length,reported:result.findings.length,
-            partial:!dependencyContext.stats.complete, context:dependencyContext.stats,
-            requests:result.requests,sourceBatches:result.sourceBatches,synthesisPasses:result.synthesisPasses }
-        } catch (error) {
-          signal.throwIfAborted()
-          outcome = { role,error:'Reviewer could not complete dependency analysis.',partial:true,context:dependencyContext.stats }
-          // No successful completion marker is written when any source or
-          // synthesis request fails. An earlier finding remains in history.
-        }
-        db.prepare('INSERT OR REPLACE INTO reviewer_context_runs VALUES(?,?,?,?,?)')
-          .run(review.id,file.fingerprint,role,Date.now(),JSON.stringify(outcome))
-        outcomes.push(outcome)
-      }
+      const keys = roles.map(role=>[review.id,file.fingerprint,role].join(':'))
+      if (keys.some(key=>runningRoles(db).has(key))) throw new Error('A selected reviewer is already running for this file.')
+      keys.forEach(key=>runningRoles(db).add(key))
+      let outcomes
+      try {
+        outcomes = await Promise.all(roles.map(async (role,index) => {
+          const found = new Set()
+          let outcome = { role,status:'starting',parentSessionId:sessionId,partial:true,context:dependencyContext.stats,count:0,startedAt:Date.now() }
+          function save(update) {
+            outcome = { ...outcome, ...update }
+            db.prepare('INSERT OR REPLACE INTO reviewer_context_runs VALUES(?,?,?,?,?)')
+              .run(review.id,file.fingerprint,role,Date.now(),JSON.stringify(outcome))
+          }
+          save({})
+          try {
+            if (!nativeReview) throw new Error('Native Harness review is unavailable.')
+            const result = await nativeReview.run({ project,sessionId,role,evidence,signal,
+              launch:(childId,start)=>launchReviewer ? launchReviewer({project,sessionId,review,role,childId,signal},start) : start(),
+              onProgress:save,
+              onFinding(item, native) {
+                signal.throwIfAborted()
+                const finding = normalizeFinding(item,file,rows,role)
+                if (!finding) return { accepted:false,reason:'A finding must cite a changed source line and include title, explanation and severity.' }
+                const id = digest([finding.id,review.id])
+                saveFinding(db,{...finding,id,contextReviewId:review.id,related:relatedReferences(item),native})
+                found.add(id); save({count:found.size})
+                return {accepted:true,id}
+              },
+            })
+            save({ ...result,status:'completed',count:found.size,partial:!dependencyContext.stats.complete,endedAt:Date.now() })
+          } catch (error) {
+            save({status:signal.aborted?'aborted':'error',error:string(error.message,400)||'Reviewer could not complete dependency analysis.',partial:true,endedAt:Date.now()})
+          } finally { runningRoles(db).delete(keys[index]) }
+          return outcome
+        }))
+      } finally { keys.forEach(key=>runningRoles(db).delete(key)) }
+      signal.throwIfAborted()
       return { ...details(db, file, review), outcomes, context:dependencyContext.stats }
     }
     throw new Error('Unknown review action.')
@@ -550,6 +616,9 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, director
   return { handle, beginTask, checkpointTask, finishTask, async dispose() {
     disposed = true
     for (const controller of building.values()) controller.abort()
+    for (const job of jobs.values()) if (job.status==='running') job.controller.abort()
+    await Promise.allSettled([...jobs.values()].map(job=>job.work))
+    jobs.clear()
     for (const capture of taskCaptures.values()) await cleanup(capture)
     taskCaptures.clear()
     sessions.clear()

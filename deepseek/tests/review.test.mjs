@@ -10,6 +10,22 @@ import { reviewGraph, impactGraph, parseCoverage, coverageSummary } from '../gra
 import { loadPull, publishPull } from '../graph-ui/review-github.mjs'
 import { createCodeReview } from '../graph-ui/review-host.mjs'
 
+
+function fixtureNative(ctx) {
+  return { async run({role,evidence,signal,onFinding,onProgress}) {
+    const childSessionId='fixture-'+role
+    onProgress({status:'running',childSessionId,runId:'run-'+role})
+    const prepared=await ctx.get('llm').prepareCall()
+    let findings=[]
+    for await(const chunk of prepared.stream({messages:[{content:[{text:JSON.stringify(evidence)}]}]})) {
+      signal.throwIfAborted()
+      if(chunk.type==='block-end')findings=JSON.parse(chunk.block.text)
+    }
+    for(const item of findings)onFinding(item,{childSessionId,callId:'fixture-call'})
+    return {requests:1,sourceBatches:1,synthesisPasses:0,reported:findings.length,childSessionId,runId:'run-'+role}
+  } }
+}
+
 const binary = join(import.meta.dirname, '../../plugins/graph-map/bin/graph-map')
 const signal = AbortSignal.timeout(90000)
 
@@ -133,7 +149,7 @@ test('automatic task capture compares actual dirty workspace boundaries and eval
     yield {type:'finish',reason:{kind:'stop'}}
   }}}}:undefined}
   const project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16),modelSelection:{provider:'fixture',model:'fixture'}}
-  const service=createCodeReview({ctx,binary,runtimeTraces:{},taskFor:async()=>({task}),directory:join(dir,'state')})
+  const service=createCodeReview({ctx,nativeReview:fixtureNative(ctx),binary,runtimeTraces:{},taskFor:async()=>({task}),directory:join(dir,'state')})
   t.after(async()=>{await service.dispose();await rm(dir,{recursive:true,force:true})})
   await service.handle(project,'session',{action:'settings',capture:true,models:true,limit:1},signal)
   await writeFile(join(root,'a.js'),'export function a(){return 2}\n')

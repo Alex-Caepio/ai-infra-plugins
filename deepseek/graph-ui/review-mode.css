@@ -113,3 +113,11 @@
 .review-context-run { display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 7px; padding:7px; border:1px solid var(--line); border-radius:5px; }
 .review-context-run small { grid-column:1/-1; overflow-wrap:anywhere; }
 .review-related-evidence { display:grid; gap:3px; border-top:1px solid var(--line); padding-top:5px; }
+
+.review-native-tree { display:grid; gap:5px; border-left:2px solid var(--line); padding-left:8px; }
+.review-native-tree .review-context-run { margin-left:6px; }
+.review-live-markers { display:flex; flex-wrap:wrap; gap:3px; margin:3px 7px; }
+.review-live-markers .review-badge, .review-badge[data-kind=reviewer] { color:var(--reviewer-color); border-color:var(--reviewer-color); background:color-mix(in srgb,var(--reviewer-color) 12%,var(--paper)); }
+.review-node[data-reviewer-findings=true] { border-left:3px solid var(--review-amber); }
+.review-line:has(.review-live-markers) { background:color-mix(in srgb,var(--review-amber) 14%,var(--paper)); }
+.review-wires > path[data-reviewer=true] { stroke:var(--reviewer-color); stroke-width:2.6; opacity:1; }
