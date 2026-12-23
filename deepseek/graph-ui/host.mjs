@@ -542,11 +542,12 @@ export function mountGraphView(ctx, { binary, assets }) {
   }
   // The trusted plugin supplies a bounded fact. The task identity, timestamp
   // and project always come from the live host, including for policy hooks.
-  function recordSignal({ sessionId, callId, root, signal }, fromHook = true) {
+  function recordSignal({ sessionId, callId, root, signal, codexEndedAt }, fromHook = true) {
     const active = liveActivity.get(sessionId), fact = normalizeSignal(signal)
     if (!fact || !Number.isSafeInteger(active?.seq) || !validCall(callId) ||
         fromHook && (!active.calls.has(callId) || typeof root !== 'string') || lifetime.signal.aborted) return false
-    const entry = { kind: 'signal', sessionId, turnSeq: active.seq, callId, at: Date.now(), signal: fact }
+    const at = Number.isSafeInteger(codexEndedAt) ? codexEndedAt : Date.now()
+    const entry = { kind: 'signal', sessionId, turnSeq: active.seq, callId, at, signal: fact }
     const pending = Promise.resolve(activeProjects.get(sessionId)).then(async project => {
       if (!project?.root || fromHook && project.root !== root) return
       active.evidence.push(entry)
@@ -662,6 +663,8 @@ export function mountGraphView(ctx, { binary, assets }) {
       if (req.method === 'GET' && path === `/api/projects/${id}/graph/runtime-traces`) {
         const traceId = url.searchParams.get('trace_id')
         const result = traceId ? await runtimeTraces.flow(id, traceId) : runtimeTraces.status(id)
+        const testCommand = ctx.get?.('graphTestCommand')
+        if (!traceId && testCommand) result.agentTestCommand = testCommand
         if (!signal.aborted) return replyJson(res, 200, result)
         return
       }
@@ -958,7 +961,10 @@ export function mountGraphView(ctx, { binary, assets }) {
     for (const signal of moduleSignals(exec, result)) recordSignal({ sessionId, callId: exec.callId, signal }, false)
     const outcome = toolOutcome(exec, result)
     if (!outcome) return
-    const at = Date.now(), callId = exec.callId, turnSeq = active.seq
+    // Codex records the end of the call before delivering its hook. Keep the
+    // outcome inside that step's recorded time interval for evaluation.
+    const at = Number.isSafeInteger(exec.codexEndedAt) ? exec.codexEndedAt : Date.now()
+    const callId = exec.callId, turnSeq = active.seq
     const pending = Promise.resolve(activeProjects.get(sessionId)).then(async project => {
       if (!project?.root || !await inWorkspace(project.root, outcome)) return
       correlation.finish({ projectId: project.id, sessionId, turnSeq, startedAt: active.startedAt, callId, at, outcome })

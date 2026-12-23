@@ -93,6 +93,10 @@ export function createRuntimeTraceView({ get, request, onFlow, onStatus }) {
   const cancel = () => { clearTimeout(timer); controller?.abort() }
   function applyStatus(status) {
     current = status
+    if (status.agentTestCommand) {
+      tests.querySelector('code').textContent = status.agentTestCommand
+      tests.lastElementChild.textContent = 'Run from the project root in the active Codex thread. Only configured local origins receive the trace context. Confirmed calls appear in Agent trace & evals.'
+    }
     const enabled = !!status.active
     captureState.textContent = enabled ? '● Receiving spans' : 'Capture off'
     captureState.dataset.active = String(enabled)

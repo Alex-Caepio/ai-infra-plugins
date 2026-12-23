@@ -51,7 +51,8 @@ export function apply(ctx) {
 }
 
 const execute = promisify(execFile)
-const binary = [join(import.meta.dirname, '../bin/graph-map'), join(import.meta.dirname, '../../plugins/graph-map/bin/graph-map')].find(existsSync)
+const binary = ['../bin/graph-map','../../bin/graph-map','../../plugins/graph-map/bin/graph-map']
+  .map(path => join(import.meta.dirname, path)).find(existsSync)
 const localEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C' })
 
 // Use the full file/relation set used by Rust task_history, avoiding UI
@@ -109,7 +110,7 @@ async function headless(cwd, dir, prompt, signal) {
   return evidence
 }
 
-async function repeat(root, scenario, prompt, signal) {
+async function repeat(root, scenario, prompt, signal, run, suite) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'graph-map-scenario-')))
   const cwd = join(dir, 'workspace')
   try {
@@ -124,7 +125,7 @@ async function repeat(root, scenario, prompt, signal) {
     const snapshot = suffix => graph(cwd, join(dir, suffix), signal).catch(() => undefined)
     const before = needGraph && await snapshot('before')
     signal.throwIfAborted()
-    const evidence = await headless(cwd, dir, prompt, signal)
+    const evidence = await run(cwd, dir, prompt, signal)
     if (evidence?.trace?.promptHash !== scenario.promptHash) throw new Error('Turn unavailable')
     const after = before && await snapshot('after')
     signal.throwIfAborted()
@@ -132,31 +133,32 @@ async function repeat(root, scenario, prompt, signal) {
     const report = agentReport({ ...evidence, comparison })
     // Keep headless static-only snapshots separate from Web runs, which can
     // include compiler and language-server edges.
-    report.suite += '+headless-static/1'
+    report.suite += suite
     report.scenarios = evaluateScenarios({ report, comparison, capture, promptHash: evidence.trace.promptHash })
     return { ...report.scenarios[0], quality: solutionQuality(report) }
   } finally { await rm(dir, { recursive: true, force: true }) }
 }
 
 const usage = 'From your Git root, use node /path/to/graph-ui/run-scenario.mjs --id NAME [--repeat 1..20] [--run]'
-async function main() {
+export async function runScenarios({ run = headless, suite = '+headless-static/1',
+  profile = 'DSH headless', help = usage } = {}) {
   const { values } = parseArgs({ options: {
     id: { type: 'string' }, repeat: { type: 'string', default: '1' }, run: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } })
-  if (values.help) return console.log(usage)
+  if (values.help) return console.log(help)
   if (!values.id || !/^(?:[1-9]|1\d|20)$/.test(values.repeat)) throw new Error('Invalid options')
   const root = await realpath(process.cwd())
   const { scenario, prompt } = await scenarioForRun(root, values.id)
   const { id, version, revision, fingerprint } = scenario, count = Number(values.repeat)
   if (!values.run) return console.log(JSON.stringify({ id, version, revision, fingerprint, count,
-    notice: 'Review the scenario prompt in .graph-map/scenarios.json. Add --run to invoke your DSH headless profile in disposable local clones. Model usage may be billed.' }))
+    notice: 'Review the scenario prompt in .graph-map/scenarios.json. Add --run to invoke your ' + profile + ' profile in disposable local clones. Model usage may be billed.' }))
   const cancellation = new AbortController()
   for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => cancellation.abort())
   const results = []
   try {
     for (let i = 0; i < count; i++) {
       cancellation.signal.throwIfAborted()
-      results.push(await repeat(root, scenario, prompt, cancellation.signal))
+      results.push(await repeat(root, scenario, prompt, cancellation.signal, run, suite))
     }
   } finally {
     if (results.length) console.log(JSON.stringify({ requested: count, results, aggregates: aggregateScenarios(results) }, null, 2))
@@ -164,7 +166,7 @@ async function main() {
   if (results.some(result => result.status !== 'pass')) process.exitCode = 1
 }
 
-if (import.meta.main) main().catch(() => {
+if (import.meta.main) runScenarios().catch(() => {
   console.error('Cannot run scenario. Check the scenario file, Git revision, and DSH headless profile.\n' + usage)
   process.exitCode = 2
 })

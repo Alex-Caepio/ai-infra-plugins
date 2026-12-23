@@ -103,9 +103,20 @@ Install the prebuilt Desktop Extension (`0.2.0`, `40,590,139` bytes, `sha256: f4
 - Configures `server.type: "binary"` (`${__dirname}/bin/ai-infra-mod mcp`) with all 6 sibling ELFs (`graph-map`, `orch-engine`, `context-graph-engine`, `skill-foundry`, `guardrails`, `skillcache-engine`) bundled in `bin/`.
 - Prompts once for `user_config.projectDir`, exporting `AI_INFRA_ROOT` and `AI_INFRA_RESTRICT_ROOT=1` so all 80 tools canonicalize paths inside `AI_INFRA_ROOT` and reject path-escape attempts (`isError: true`).
 
-## Codex CLI Installation & Validation
+## Codex Desktop and CLI
 
-Verified against `codex` (`0.169.0`) (Codex CLI installs plugins via marketplace rather than a directory flag):
+For Graph Map with Codex threads, live Trajectory and Replay, Code View, Request Flow, evaluations, review tasks and Fixer previews, install the [Codex workbench](./codex/README.md) from this checkout. Tested on Linux x86-64 with Node 26.14.0 and Codex CLI 0.179.0.
+
+```bash
+node codex/install.mjs --install
+node codex/verify.mjs
+```
+
+Review the bundled commands in **Settings → Hooks** or `/hooks` before using live task capture. Verification exits with code 2 while hook trust is pending. In a new Codex conversation, ask to open Graph Map for the current project. The installed suite includes all six engines and the `graph_map_open` MCP tool. Its project-scoped UI opens in the Codex browser panel or a local browser.
+
+### Base marketplace
+
+For engine-only packages, the original marketplace remains available. Choose one marketplace source for `ai-infra-plugins` and avoid enabling the suite and duplicate engine hooks together.
 
 ```bash
 # Register the GitHub (or local checkout) marketplace (.agents/plugins/marketplace.json)
