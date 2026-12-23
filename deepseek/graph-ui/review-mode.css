@@ -132,6 +132,17 @@
 .review-report-finding[data-consensus=disputed] { border-left:3px solid var(--review-amber); }
 .review-report-audit summary { cursor:pointer; font-weight:600; }
 
+.review-fix-picker { display:grid; gap:7px; padding:8px; border:1px solid var(--purple-line); border-radius:6px; min-width:0; }
+.review-fix-picker .review-actions > small { margin-inline-start:auto; }
+.review-fix-list { display:grid; gap:5px; max-height:min(44vh,440px); overflow:auto; }
+.review-fix-row { display:grid; gap:4px; padding:7px; border:1px solid var(--line); border-radius:5px; min-width:0; }
+.review-fix-row:has(:checked) { background:var(--purple-soft); border-color:var(--purple-line); }
+.review-fix-row label { display:grid; align-items:start; gap:6px; grid-template-columns:auto minmax(0,1fr) auto; cursor:pointer; }
+.review-fix-row input[type=checkbox] { margin:2px 0; accent-color:var(--purple); }
+.review-fix-row p { margin:0; color:var(--ink-2); }
+.graph-review-mode .button.review-fix-action:enabled { color:var(--purple); background:var(--purple-soft); border-color:var(--purple-line); font-weight:600; }
+.graph-review-mode .button.review-fix-action:enabled:hover { border-color:var(--purple); }
+
 .review-repair-panel { display:grid; gap:7px; padding:8px; border:1px solid var(--line); border-left:3px solid var(--review-green); border-radius:6px; overflow-wrap:anywhere; }
 .review-repair-panel .review-context-run { margin:2px 0; }
 

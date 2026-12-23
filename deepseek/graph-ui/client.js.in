@@ -4,7 +4,7 @@ window.__ModuleLoader__.load({
   factory: require => {
     const { createElement: h, useEffect, useRef, useState } = require('react')
     const inject = ['slots', 'uiConversation', 'uiSession', 'uiWorkspace']
-    let pendingJump, pendingReplay, nextReplayRequest = Date.now()
+    let pendingJump, pendingReplay, pendingReview, nextReplayRequest = Date.now()
     const jumpListeners = new Set()
     const splitListeners = new Map()
     const moduleListeners = new Map()
@@ -268,8 +268,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let requestedMore = false, timer, lookup, attempted, timelinePress, timelineTimer
         const relevant = () => {
-          const request = pendingReplay?.sessionId === sessionId ? pendingReplay : pendingJump?.sessionId === sessionId ? pendingJump : null
-          return request && Date.now() < request.expires ? request : null
+          return [pendingReview, pendingReplay, pendingJump].find(request => request?.sessionId === sessionId && Date.now() < request.expires)
         }
         function relay() {
           const request = relevant()
@@ -387,11 +386,16 @@ window.__ModuleLoader__.load({
       const task = useRef(null)
       task.current = { kind: 'ai-infra-graph-task', sessionId, running, turn }
       const sendTask = () => frame.current?.contentWindow?.postMessage(task.current, window.location.origin)
+      const sendReview = () => {
+        if (pendingReview?.sessionId !== sessionId || Date.now() >= pendingReview.expires) return
+        frame.current?.contentWindow?.postMessage({ ...pendingReview, kind: 'ai-infra-graph-review-focus' }, window.location.origin)
+      }
       const sendReplay = () => {
         if (pendingReplay?.sessionId !== sessionId || Date.now() >= pendingReplay.expires) return
         frame.current?.contentWindow?.postMessage({ ...pendingReplay, kind: 'ai-infra-graph-replay-focus' }, window.location.origin)
       }
       useEffect(sendTask, [running, turn, sessionId, directory])
+      useEffect(() => { jumpListeners.add(sendReview); return () => jumpListeners.delete(sendReview) }, [sessionId, directory])
       useEffect(() => { jumpListeners.add(sendReplay); return () => jumpListeners.delete(sendReplay) }, [sessionId, directory])
       useEffect(() => {
         const focus = () => {
@@ -420,13 +424,23 @@ window.__ModuleLoader__.load({
             return
           }
           if (message.kind === 'ai-infra-graph-task-request') { sendTask(); return }
+          if (message.kind === 'ai-infra-graph-review-ready') { sendReview(); return }
+          if (message.kind === 'ai-infra-graph-review-accepted') {
+            if (pendingReview?.sessionId === sessionId && pendingReview.requestId === message.requestId) pendingReview = undefined
+            return
+          }
           if (message.kind === 'ai-infra-graph-replay-ready') { sendReplay(); return }
           if (message.kind === 'ai-infra-graph-replay-accepted') {
             if (pendingReplay?.sessionId === sessionId && pendingReplay.requestId === message.requestId) pendingReplay = undefined
             return
           }
           if (message.kind === 'ai-infra-graph-review-task') {
-            if(validSession(message.actionSessionId)&&message.actionSessionId!==sessionId)context.get('uiWorkspace')?.openSession?.(message.actionSessionId)
+            const workspace = context.get('uiWorkspace')
+            if (!validSession(message.actionSessionId) || message.actionSessionId === sessionId || !workspace?.openSession) return
+            pendingReview = message.focusReview === true && /^[a-f0-9]{16}$/.test(message.projectId) ?
+              { sessionId: message.actionSessionId, projectId: message.projectId, requestId: ++nextReplayRequest, expires: Date.now() + 30000 } : undefined
+            workspace.openSession(message.actionSessionId)
+            if (pendingReview) for (const listener of jumpListeners) listener()
             return
           }
           if (message.kind === 'ai-infra-graph-trajectory') {

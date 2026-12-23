@@ -49,7 +49,7 @@ test('preflight rejects a concurrent change and symlink without overwriting exis
   assert.equal(await readFile(external,'utf8'),'Outside')
 })
 
-function fixtureNative({stillPresent=false,oscillate=false,steadyChanges=false}) {
+function fixtureNative({stillPresent=false,oscillate=false}) {
   let fixes=0
   return {
     async run({role,evidence,onFinding,onProgress}) {
@@ -72,10 +72,10 @@ function fixtureNative({stillPresent=false,oscillate=false,steadyChanges=false})
       const assignment=makeFixAssignment(12000,onProgress),issues=[]
       for(let page=1;page;){const data=assignment.context(page,'context');issues.push(...data.records.filter(item=>item.type==='confirmed-finding'));page=data.nextPage}
       await assignment.read('a.js',0,'read');fixes++
-      if(stillPresent&&fixes>1&&!oscillate&&!steadyChanges){
+      if(stillPresent&&fixes>1&&!oscillate){
         assignment.finish({items:issues.map(issue=>({id:issue.id,status:'unresolved',reason:'No further applicable changes'})),summary:'Unable to fix'},'finish')
       }else{
-        assignment.edit({path:'a.js',oldText:'return '+(steadyChanges?fixes+1:fixes===1?2:3),newText:'return '+(steadyChanges?fixes+2:stillPresent?(fixes===1?3:2):1),issueIds:issues.map(issue=>issue.id)},'edit')
+        assignment.edit({path:'a.js',oldText:'return '+(fixes===1?2:3),newText:'return '+(stillPresent?(fixes===1?3:2):1),issueIds:issues.map(issue=>issue.id)},'edit')
         assignment.finish({items:issues.map(issue=>({id:issue.id,status:'addressed',reason:'Updated return'})),summary:'Proposed fix'},'finish')
       }
       return {...assignment.result(),changes:assignment.changes(),childSessionId}
@@ -83,26 +83,87 @@ function fixtureNative({stillPresent=false,oscillate=false,steadyChanges=false})
   }
 }
 
-for(const stillPresent of [false,true])test('automatic native repair '+(stillPresent?'does not resolve a failed verification':'applies and verifies a confirmed issue'),async t=>{
+function taskManager() {
+  let seq=0
+  return {
+    anchor:()=>null,dispose:async()=>{},
+    async schedule({execute,update,signal,executionSignal}){
+      const sessionId='fresh-'+(++seq)
+      update({reviewSessionId:sessionId,status:'queued'})
+      const completion=Promise.resolve().then(async()=>{
+        update({status:'running'})
+        const result=await execute({sessionId,turnSeq:1,signal:executionSignal??signal})
+        update({status:result.status,summary:result})
+        return {...result,reviewSessionId:sessionId}
+      })
+      return {sessionId,completion}
+    }
+  }
+}
+
+async function settle(query){
+  for(let i=0;i<500;i++){
+    const result=await query('repair-report')
+    if(result.status!=='running')return result
+    await new Promise(resolve=>setTimeout(resolve,20))
+  }
+  assert.fail('Manual repair did not settle.')
+}
+async function reviewFile(query,path='a.js'){
+  await query('reviewers',{path,roles:['logic','architecture'],autoFix:true})
+  for(let i=0;i<500;i++){
+    const result=await query('review-progress',{path})
+    if(result.job?.status!=='running')return result
+    await new Promise(resolve=>setTimeout(resolve,20))
+  }
+  assert.fail('Review did not settle.')
+}
+async function fix(query,choose=repair=>repair.eligibleIds){
+  const before=await query('repair-report')
+  await query('start-repair',{reportId:before.eligibleReportId,issueIds:choose(before)})
+  return settle(query)
+}
+async function verify(query,waiting){
+  assert.equal(waiting.status,'awaiting-review',JSON.stringify(waiting))
+  assert.equal(waiting.canReReview,true)
+  const started=await query('start-re-review',{repairId:waiting.id,roundNumber:waiting.number})
+  assert.ok(started.reReviewTask?.reviewSessionId,JSON.stringify(started))
+  return settle(query)
+}
+
+for(const stillPresent of [false,true])test('explicit repair waits across restart for a fresh task and '+(stillPresent?'leaves failed verification open':'verifies the chosen issue'),async t=>{
   const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
-  const binary=join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),state=join(directory,'state'),make=()=>createCodeReview({ctx:{get:()=>null},binary,nativeReview:fixtureNative({stillPresent}),runtimeTraces:{},directory:state})
+  const binary=join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),state=join(directory,'state'),reviewTasks=taskManager()
+  const make=()=>createCodeReview({ctx:{get:()=>null},binary,reviewTasks,nativeReview:fixtureNative({stillPresent}),runtimeTraces:{},directory:state})
   let service=make();t.after(()=>service.dispose())
   const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
   const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
-  const response=await query('reviewers',{path:'a.js',roles:['logic','architecture'],autoFix:true})
-  const repair=await query('repair-report')
-  assert.equal(repair.applied,true,JSON.stringify(repair))
-  assert.equal(repair.fixer.childSessionId,'fixer')
-  assert.equal(repair.rounds.length,stillPresent?2:1)
+  await reviewFile(query)
+  const report=await query('review-report')
+  assert.equal(report.repair.status,'idle');assert.equal(report.repair.eligibleIds.length,1)
+  const waiting=await fix(query)
+  assert.equal(waiting.applied,true,JSON.stringify(waiting));assert.equal(waiting.canStart,false)
+  assert.equal(waiting.fixer.childSessionId,'fixer');assert.deepEqual(waiting.verifiers,[])
+  assert.equal((await query('review-report')).automation.cycles.length,1)
+  assert.equal((await query('review-progress',{path:'a.js'})).findings[0].state,'open')
+  await assert.rejects(fix(query),/re-review/i)
+  await assert.rejects(query('start-re-review',{repairId:waiting.id,roundNumber:0}),/repair/i)
+  await assert.rejects(query('start-consensus'),/applied repair/i)
+  await assert.rejects(query('finding',{path:'a.js',finding:report.report.groups[0].primary,state:'dismissed'}),/applied repair/i)
+  await service.dispose();service=make();await query('restore')
+  await assert.rejects(query('start-re-review',{repairId:'outdated'}),/repair/i)
+  const repair=await verify(query,await query('repair-report'))
+  assert.equal(repair.rounds.length,1);assert.equal(repair.canReReview,false)
+  await assert.rejects(query('start-re-review',{repairId:waiting.id,roundNumber:waiting.number}),/repair/i)
   assert.equal(repair.pendingConfirmed,stillPresent?1:0);assert.equal(repair.verifiedConfirmed,stillPresent?0:1)
-  if(stillPresent){assert.equal(repair.rounds[0].verified,0);assert.match(repair.error,/no applicable changes/i);assert.equal(repair.rounds[1].status,'needs-review')}
+  if(stillPresent){assert.equal(repair.rounds[0].verified,0);assert.equal(repair.outcomes[0].status,'still-present');assert.equal(repair.canStart,true)}
   else{assert.equal(repair.changes.length,1);assert.equal(repair.verifiers.length,3);assert.equal(repair.outcomes[0].status,'verified-fixed');assert.equal(repair.regression.openFindings,0)}
   assert.equal(await readFile(join(root,'a.js'),'utf8'),`export function a(){return ${stillPresent?3:1}}\n`)
-  assert.equal(response.findings.find(finding=>finding.consensus?.status==='confirmed').state,stillPresent?'open':'resolved')
+  assert.equal((await query('review-progress',{path:'a.js'})).findings[0].state,stillPresent?'open':'resolved')
   assert.equal(repair.status,stillPresent?'needs-review':'completed',JSON.stringify(repair))
-  const repairSnapshot=await service.handle(project,'session',{action:'restore',id:repair.rounds[0].repairReviewId},signal)
+  const repairSnapshot=await service.handle(project,repair.reReviewTask.reviewSessionId,{action:'linked-review'},signal)
   assert.equal(repairSnapshot.repairSource.sourceReviewId,snapshot.id)
-  await service.dispose();service=make();await service.handle(project,'session',{action:'restore',id:snapshot.id},signal)
+  await service.dispose();service=make();await query('restore')
   const restored=await query('repair-report');assert.equal(restored.pendingConfirmed,repair.pendingConfirmed);assert.deepEqual(restored.rounds,repair.rounds)
 })
 
@@ -110,31 +171,51 @@ test('manual repair is opt-in and rejects a stale final report without touching 
   const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
   const nativeReview=fixtureNative({});let fixerCalls=0
   const realFix=nativeReview.fix;nativeReview.fix=async args=>{fixerCalls++;return realFix(args)}
-  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,runtimeTraces:{},directory:join(directory,'state')})
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
   t.after(()=>service.dispose())
   const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
   const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
-  await query('reviewers',{path:'a.js',roles:['logic','architecture']})
+  await reviewFile(query)
+  const {eligibleReportId:reportId,eligibleIds:issueIds}=await query('repair-report')
+  for(const selection of [{},{reportId,issueIds:[]},{reportId,issueIds:[...issueIds,'unknown']},{reportId:'stale',issueIds},{reportId,issueIds:[...issueIds,...issueIds]}])
+    await assert.rejects(query('start-repair',selection),/select|report|confirmed/i)
   assert.equal(fixerCalls,0);assert.equal((await query('repair-report')).status,'idle')
   const newer='// New user change\nexport function a(){return 2}\n'
   await writeFile(join(root,'a.js'),newer)
-  await query('start-repair')
-  for(let attempt=0;attempt<200;attempt++) {
-    const record=await query('repair-report')
-    if(record.status!=='running') {assert.equal(record.status,'error');assert.match(record.error,/working tree changed/i);break}
-    await new Promise(resolve=>setTimeout(resolve,25))
-  }
+  await query('start-repair',{reportId,issueIds})
+  const record=await settle(query)
+  assert.equal(record.status,'error');assert.match(record.error,/working tree changed/i)
   assert.equal(fixerCalls,0);assert.equal(await readFile(join(root,'a.js'),'utf8'),newer)
 })
 
-
-test('the repair loop stops explicitly when a fixer returns to a previously reviewed workspace',async t=>{
+test('a failed task launch allows a manual retry without applying a second fix',async t=>{
   const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
-  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({stillPresent:true,oscillate:true}),runtimeTraces:{},directory:join(directory,'state')})
+  const reviewTasks=taskManager(),schedule=reviewTasks.schedule
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({}),reviewTasks,runtimeTraces:{},directory:join(directory,'state')})
   t.after(()=>service.dispose())
   const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
-  await service.handle(project,'session',{action:'reviewers',id:snapshot.id,path:'a.js',roles:['logic','architecture'],autoFix:true},signal)
-  const repair=await service.handle(project,'session',{action:'repair-report',id:snapshot.id},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  const waiting=await fix(query)
+  reviewTasks.schedule=async()=>{throw new Error('Task manager offline')}
+  await assert.rejects(query('start-re-review',{repairId:waiting.id,roundNumber:waiting.number}),/Task manager offline/)
+  reviewTasks.schedule=schedule
+  const retry=await query('repair-report')
+  assert.equal(retry.canStart,false);assert.equal(retry.repairReviewId,waiting.repairReviewId)
+  const verified=await verify(query,retry)
+  assert.equal(verified.status,'completed');assert.equal(verified.rounds.length,1)
+  assert.equal(verified.fixer.childSessionId,waiting.fixer.childSessionId)
+})
+
+test('returning to a previously reviewed workspace cannot silently resolve a finding',async t=>{
+  const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({stillPresent:true,oscillate:true}),reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
+  t.after(()=>service.dispose())
+  const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  await verify(query,await fix(query))
+  const repair=await verify(query,await fix(query))
   assert.equal(repair.status,'needs-review',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,1);assert.equal(repair.rounds.length,2)
   assert.match(repair.error,/already reviewed workspace state/i);assert.equal(repair.outcomes[0].status,'unverified');assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 2}\n')
 })
@@ -164,7 +245,7 @@ test('successive repairs retain unrelated pending findings after resolving part 
       const assignment=makeFixAssignment(12000,onProgress),issues=[],records=[]
       for(let page=1;page;){const data=assignment.context(page,'context');issues.push(...data.records.filter(item=>item.type==='confirmed-finding'));records.push(...data.records);page=data.nextPage}
       const path=fixCalls===1?'a.js':'b.js',chosen=issues.filter(issue=>issue.finding.path===path)
-      assert.equal(issues.length,fixCalls===1?2:1)
+      assert.equal(issues.length,1);assert.equal(issues[0].finding.path,path)
       if(fixCalls===2)assert.ok(records.some(record=>record.currentSource&&record.type==='source-block'&&record.path==='b.js'&&record.code.includes('return 2')))
       await assignment.read(path,0,'read')
       assignment.edit({path,oldText:'return 2',newText:'return 1',issueIds:chosen.map(issue=>issue.id)},'edit')
@@ -172,27 +253,42 @@ test('successive repairs retain unrelated pending findings after resolving part 
       return {...assignment.result(),changes:assignment.changes(),childSessionId}
     }
   }
-  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,runtimeTraces:{},directory:join(directory,'state')})
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
   t.after(()=>service.dispose())
   const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
-  const review=(path,autoFix)=>service.handle(project,'session',{action:'reviewers',id:snapshot.id,path,roles:['logic','architecture'],autoFix},signal)
-  await review('a.js',false);await review('b.js',true)
-  const repair=await service.handle(project,'session',{action:'repair-report',id:snapshot.id},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query);await reviewFile(query,'b.js')
+  const {report,repair:initial}=await query('review-report')
+  assert.equal(initial.eligibleIds.length,2)
+  const first=report.groups.find(group=>report.candidates.find(finding=>finding.id===group.primary).path==='a.js')
+  const part=await verify(query,await fix(query,()=>[first.id]))
+  assert.equal(fixCalls,1);assert.equal(part.pendingConfirmed,1);assert.equal(part.verifiedConfirmed,1)
+  assert.equal(await readFile(join(root,'b.js'),'utf8'),'export function b(){return 2}\n')
+  const current=(action,fields={})=>query(action,{id:part.repairReviewId,...fields})
+  const next=await current('repair-report')
+  assert.equal((await current('review-report')).report.recommendation,'needs-changes')
+  assert.equal(next.eligibleEarlier.length,1);assert.equal(next.eligibleEarlier[0].path,'b.js')
+  await assert.rejects(current('start-repair',{reportId:next.eligibleReportId,issueIds:[first.id]}),/confirmed|select/i)
+  const repair=await verify(current,await fix(current,()=>[next.eligibleEarlier[0].id]))
   assert.equal(repair.status,'completed',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,2)
-  assert.deepEqual(repair.rounds.map(round=>[round.attempted,round.verified,round.remaining]),[[2,1,1],[1,1,0]])
+  assert.deepEqual(repair.rounds.map(round=>[round.attempted,round.verified,round.remaining]),[[1,1,1],[1,1,0]])
   assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 1}\n');assert.equal(await readFile(join(root,'b.js'),'utf8'),'export function b(){return 1}\n')
 })
 
 
-test('unique edits without a reduction in confirmed findings stop the loop with an explicit remaining backlog',async t=>{
+test('a changed workspace during the pause prevents a stale fix being marked resolved',async t=>{
   const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
-  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({stillPresent:true,steadyChanges:true}),runtimeTraces:{},directory:join(directory,'state')})
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({}),reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
   t.after(()=>service.dispose())
   const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
-  await service.handle(project,'session',{action:'reviewers',id:snapshot.id,path:'a.js',roles:['logic','architecture'],autoFix:true},signal)
-  const repair=await service.handle(project,'session',{action:'repair-report',id:snapshot.id},signal)
-  assert.equal(repair.status,'needs-review',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,1);assert.equal(repair.rounds.length,3)
-  assert.match(repair.error,/did not reduce the confirmed finding backlog/i);assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 5}\n')
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  const waiting=await fix(query)
+  await writeFile(join(root,'a.js'),'// Different working tree\n')
+  const result=await verify(query,waiting)
+  assert.equal(result.status,'needs-review');assert.equal(result.verifiedConfirmed,0);assert.equal(result.pendingConfirmed,1)
+  assert.equal(result.outcomes[0].status,'unverified')
+  assert.match(result.error,/workspace changed/i);assert.equal(await readFile(join(root,'a.js'),'utf8'),'// Different working tree\n')
 })
 
 test('a failed post-fix test reaches reviewers and prevents a clean final repair without confirmed regressions',async t=>{
@@ -203,11 +299,12 @@ test('a failed post-fix test reaches reviewers and prevents a clean final repair
   const shell={resolve:request=>request,async execute(request){assert.equal(request.command,'node --test');runs++;return {async result(){return {exitCode:1,stdout:{text:'Assertion failed'},stderr:{text:''}}}}}}
   const nativeReview=fixtureNative({}),run=nativeReview.run
   nativeReview.run=async args=>{if(args.evidence.repairValidation?.testStatus==='fail')reviewedFailure=true;return run(args)}
-  const service=createCodeReview({ctx:{get:key=>key==='shell'?shell:null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,runtimeTraces:{},directory:join(directory,'state')})
+  const service=createCodeReview({ctx:{get:key=>key==='shell'?shell:null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
   t.after(()=>service.dispose())
   const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
-  await service.handle(project,'session',{action:'reviewers',id:snapshot.id,path:'a.js',roles:['logic','architecture'],autoFix:true},signal)
-  const repair=await service.handle(project,'session',{action:'repair-report',id:snapshot.id},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  const repair=await verify(query,await fix(query))
   assert.equal(runs,1);assert.equal(reviewedFailure,true);assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,1)
   assert.equal(repair.rounds.length,1);assert.equal(repair.status,'needs-review');assert.equal(repair.validation.testStatus,'fail');assert.match(repair.error,/tests or evals failed/)
 })
