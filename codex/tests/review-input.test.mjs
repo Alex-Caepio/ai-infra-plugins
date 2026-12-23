@@ -10,6 +10,7 @@ import { createCodexEvents, safeHook } from '../events.mjs'
 import { installNative } from '../native.mjs'
 import { createCodeReview } from '../../deepseek/graph-ui/review-host.mjs'
 import { createReviewTaskManager } from '../../deepseek/graph-ui/review-task.mjs'
+import { reviewLaunch } from '../../deepseek/graph-ui/review-mode.js'
 
 // Keep the real event log, snapshots, task manager and cache. Stub only
 // the external Codex process and the model's independent review verdict.
@@ -91,11 +92,37 @@ async function fixture(t) {
     assert.ok(!JSON.stringify([review.task,events.sessions(),await events.sessionQuery.listEvents(id)]).includes(prompt))
     return {calls:[...calls],result:review.automation}
   }
-  return cycle
+  return {cycle,service,project,signal,events,file,input,calls}
 }
 
+test('Start AI review creates a new Codex task for the displayed Git snapshot with automatic review off',async t=>{
+  const {service,project,signal,events,file,input,calls}=await fixture(t)
+  const id=randomUUID()
+  events.ensureSession(id)
+  await writeFile(input,JSON.stringify({model:'model-a'}))
+  const call=body=>service.handle(project,id,body,signal)
+  const clean=await call({action:'open',base:'HEAD',head:'work'})
+  assert.equal(reviewLaunch(clean).request,undefined)
+  await writeFile(file,'function round(x) { return Math.round(x) }\n')
+  const snapshot=await call({action:'open',base:'HEAD',head:'work'})
+  assert.equal(snapshot.automatic.models,false)
+  assert.equal(calls.length,0)
+  const created=await call(reviewLaunch(snapshot).request)
+  assert.ok(created.reviewSessionId)
+  assert.notEqual(created.reviewSessionId,id)
+  let linked
+  do {
+    signal.throwIfAborted()
+    await new Promise(resolve=>setTimeout(resolve,10))
+    linked=await service.handle(project,created.reviewSessionId,{action:'linked-review'},signal)
+  } while(linked.automation.activeCycle)
+  assert.equal(linked.id,snapshot.id)
+  assert.equal(linked.automation.status,'completed')
+  assert.ok(calls.length>0)
+})
+
 test('automatic Codex review loads only the matching requirement and caches by actual model and requirement',async t=>{
-  const cycle=await fixture(t)
+  const {cycle}=await fixture(t)
   const up='Round half up',down='Round half down'
   const first=await cycle(up,'model-a')
   assert.ok(first.calls.some(call=>call.role==='requirements'))
@@ -108,7 +135,7 @@ test('automatic Codex review loads only the matching requirement and caches by a
 })
 
 test('mismatched Codex history cannot supply a different requirement or a clean cached verdict',async t=>{
-  const cycle=await fixture(t)
+  const {cycle}=await fixture(t)
   const {calls,result}=await cycle('Round up','model-a','Round down')
   assert.ok(calls.length>0&&calls.every(call=>!call.requirements))
   assert.equal(result.status,'partial')

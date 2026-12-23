@@ -281,7 +281,14 @@ export function mountWorkbench() {
     } : undefined,
   })
   const traceButton = () => button('Agent trace & evals', () => openHistory(undefined, true))
-  document.querySelector('.standalone-toolbar')?.append(traceButton())
+  const actions = el('div', undefined, 'graph-workbench-toolbar')
+  actions.append(traceButton())
+  document.querySelector('.standalone-toolbar')?.append(actions)
+  const quickReview = open => {
+    const start = button('Start AI review', open, 'button compact primary graph-start-review')
+    start.title = 'Review working changes against HEAD in a new Harness task using the configured AI reviewers.'
+    return start
+  }
   const mapBody = document.querySelector('#graph-map .graph-map-body')
   if (mapBody) {
     requestFlow = mountRequestFlow({ container: mapBody, get, request: graphRequest, openSource: location => showWorkingSource(location, get) })
@@ -296,7 +303,8 @@ export function mountWorkbench() {
     })
     reviewButton.setAttribute('aria-pressed', 'false')
     mapBody.addEventListener('review-mode-closed', () => reviewButton.setAttribute('aria-pressed', 'false'))
-    function openStandaloneReview() {
+    function openStandaloneReview(start = false) {
+      if (document.getElementById('graph-workbench-dialog')?.open) return
       const win = dialog('Code Review')
       win.element.classList.add('review-standalone-dialog')
       const standalone = mountReviewMode({ container: win.body, get, request: graphRequest, sessionId, projectId,
@@ -306,9 +314,9 @@ export function mountWorkbench() {
       })
       win.element.addEventListener('close', () => standalone.close(), { once: true })
       win.body.addEventListener('review-mode-closed', () => win.close(), { once: true })
-      standalone.open()
+      standalone.open({ start })
     }
-    document.querySelector('.standalone-toolbar')?.append(button('Code Review', openStandaloneReview))
+    actions.append(button('Code Review', () => openStandaloneReview()), quickReview(() => openStandaloneReview(true)))
     let reviewRequest
     window.addEventListener('message', event => {
       const message = event.data
@@ -332,7 +340,11 @@ export function mountWorkbench() {
     document.getElementById('graph-map')?.addEventListener('close', () => { requestFlow.close(); reviewMode.close() })
   }
   group.append(traceButton(), button('Code View', () => openCode()))
-  if (requestFlowButton) group.append(requestFlowButton, reviewButton)
+  if (requestFlowButton) group.append(requestFlowButton, reviewButton, quickReview(() => {
+    requestFlow.close()
+    reviewMode.open({ start: true })
+    reviewButton.setAttribute('aria-pressed', 'true')
+  }))
   group.append(button('Refresh view', () => graph.graph_workbench_action('refresh', 'view')), button('AI architecture', () => analyze('architecture')), button('Compare Git', compareRevisions), button('Task history', () => openHistory()), button('Views', namedViews), exportSelect, status)
   bar.append(group)
   contextMenu()
