@@ -200,8 +200,10 @@ fn dataflow_cache_digest(
 }
 
 #[cfg(test)]
-static SDD_CACHE_EVALUATIONS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    // Validation is synchronous. Count only misses from the calling test thread.
+    static SDD_CACHE_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Gate-1-style static dataflow validator across `spec.md -> plan.md -> tasks.md -> progress.md`.
 /// Detects dangling requirement/task IDs, duplicate task definitions, and unverified task claims.
@@ -504,7 +506,7 @@ pub fn validate_dataflow_diagnostics_in(
     }
 
     #[cfg(test)]
-    SDD_CACHE_EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SDD_CACHE_EVALUATIONS.set(SDD_CACHE_EVALUATIONS.get() + 1);
 
     let mut result = compute_dataflow_diagnostics(files, phase);
     if (root.is_some() || ir_store.is_some()) && !claims.is_empty() {
@@ -1464,14 +1466,24 @@ mod tests {
             json!({"path": "specs/001-cache/progress.md", "available": true, "text": "- [x] T001 Done early\n"}),
         ];
 
-        let before = SDD_CACHE_EVALUATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = SDD_CACHE_EVALUATIONS.get();
         let first = validate_dataflow_diagnostics(&files, "implement", 3);
-        let after_first = SDD_CACHE_EVALUATIONS.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(after_first > before);
+        let after_first = SDD_CACHE_EVALUATIONS.get();
+        assert_eq!(after_first, before + 1);
+
+        // Force a different digest to be evaluated on another thread between the two reads.
+        let mut edited = files.clone();
+        edited[1]["text"] = json!("# Plan\nCovers FR-001\n");
+        let revised =
+            std::thread::spawn(move || validate_dataflow_diagnostics(&edited, "implement", 3))
+                .join()
+                .unwrap();
+        assert!(!revised.iter().any(|v| v.code == "SDD_DANGLING_REQUIREMENT"));
+
         let second = validate_dataflow_diagnostics(&files, "implement", 3);
-        let after_second = SDD_CACHE_EVALUATIONS.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            after_second, after_first,
+            SDD_CACHE_EVALUATIONS.get(),
+            after_first,
             "identical SDD artifacts must hit digest cache"
         );
         assert_eq!(first, second);
