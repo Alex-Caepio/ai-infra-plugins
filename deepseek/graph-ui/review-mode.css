@@ -137,3 +137,5 @@
 
 .review-automation-panel { display:grid;gap:6px;padding:8px;border:1px solid var(--line);border-left:3px solid var(--purple);border-radius:6px;overflow-wrap:anywhere; }
 .review-file > .review-badge { justify-self:start; }
+
+.review-automation-panel pre { margin:0; max-height:16rem; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }

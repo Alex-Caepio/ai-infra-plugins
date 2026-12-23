@@ -524,6 +524,7 @@ export function mountGraphView(ctx, { binary, assets }) {
     const report = agentReport({ projectId: project.id, task, trace, records, ...graph, tree: execution })
     report.tree = execution
     report.scenarios = evaluateScenarios({ report, comparison: graph.comparison, capture, promptHash: trace.promptHash })
+    report.repairScenarios=(capture?.scenarios??[]).filter(scenario=>scenario.promptHash===trace.promptHash)
     if (capture?.error) report.scenarioError = capture.error
     report.scenarioCount = capture?.scenarios?.length ?? 0
     report.quality = solutionQuality(report)

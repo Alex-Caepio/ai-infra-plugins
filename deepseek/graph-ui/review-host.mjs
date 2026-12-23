@@ -12,6 +12,7 @@ import { coverageSummary, digest, impactGraph, parseCoverage, reviewGraph } from
 import { reviewers } from './review-model.mjs'
 import { createReviewConsensus, consensusSchema } from './review-consensus-host.mjs'
 import { createReviewRepair, repairSchema } from './review-repair-host.mjs'
+import { validateRepair, captureRepairScenarios } from './review-validation.mjs'
 import { planReview, selectedRoles } from './review-planner.mjs'
 import { createReviewCache, dependencyFingerprint, reviewerFingerprint, methodFingerprints, reviewCacheSchema } from './review-cache.mjs'
 import { collectReviewContext } from './review-context.mjs'
@@ -81,6 +82,7 @@ function reviewTask({ comparison, batches, report, task, step }) {
   return { id, version: 1, task: { session_id: task.session_id, turn_seq: task.turn_seq, turn_number: task.turn_number, prompt: task.prompt, status: task.status },
     step, batchCount: comparison.through_id === comparison.from_id ? 0 : (step == null ? batches.length : null),
     requirements: report?.scenarios?.flatMap(scenario => scenario.checks.map(check => ({ ...check, scenario: scenario.id }))) ?? [],
+    validationScenarios:report?.repairScenarios??[],validationScenarioError:report?.scenarioError??null,validationRunners:[...new Set((report?.steps??[]).map(step=>step.testRunner).filter(Boolean))],
     evals: report?.evals ?? [], exactTraces: report?.exactTraces ?? [],
     files, contents: {}, before, after, batches, complete: comparison.dependency_history_complete === true,
     cycles: evaluateGraph({ before, after, complete: comparison.dependency_history_complete === true }),
@@ -125,7 +127,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
   const consensus=createReviewConsensus({nativeReview,launchReviewer,loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal)})
   const repair=createReviewRepair({binary,nativeReview,consensus,launchReviewer,
     loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal),
-    saveSnapshot:remember,sourceDirectory:project=>sourcesFor(project),runReviewCycle:reviewTasks?runRepairReviewCycle:undefined,reviewPatch:async({project,sessionId,review,roles,signal,progress=()=>{}})=>{
+    saveSnapshot:remember,sourceDirectory:project=>sourcesFor(project),validateRepair:options=>validateRepair({ctx,...options}),captureValidationScenarios:(project,review,requirements,signal)=>captureRepairScenarios(project.root,review,requirements,signal),runReviewCycle:reviewTasks?runRepairReviewCycle:undefined,reviewPatch:async({project,sessionId,review,roles,signal,progress=()=>{}})=>{
       const db=await database(project.id),files=review.files.filter(file=>file.diffAvailable),evidenceCache=new Map()
       const plan=planReview(review,{requirements:'Independently review this applied repair for regressions and missing validation.',smart:true})
       const filesByPath=new Map(files.map(file=>[file.path,file]))
@@ -234,7 +236,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     signal.throwIfAborted()
     return {path,base:review.base,head:review.head,diff:rows,symbols:file.symbols,dependencyContext,dependencyCache:{key,hit},
-      requirements:string(requirements,4000),previousFindings:previousFindings(db,review,file),cycles:review.cycles,
+      requirements:string(requirements,4000),repairValidation:review.validation??null,previousFindings:previousFindings(db,review,file),cycles:review.cycles,
       coverage:review.coverage?.get(path)?coverageSummary(review.coverage.get(path),rows.filter(row=>row.kind==='added').map(row=>row.newLine)).changed:null}
   }
   function settings(db) {
@@ -282,7 +284,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       newDependencies: [...review.index.edges.values()].filter(edge => edge.change === 'added').length,
     }
     return { id: review.id, version: 1, automation:automationRecord(db,review,sessionId), consensus:consensus.summary(db,review), base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
-      task: review.task, repairSource:review.repair, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
+      task: review.task, repairSource:review.repair, repairValidation:review.validation??null, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
       exactTraces: review.exactTraces, pr: review.pr, metrics, files, automatic: settings(db),
       verdict: JSON.parse(db.prepare('SELECT body FROM approvals WHERE review=?').get(review.id)?.body ?? 'null'),
       history: db.prepare('SELECT r.id,r.created,r.summary, EXISTS(SELECT 1 FROM review_snapshots s WHERE s.id=r.id) AS saved FROM reviews r ORDER BY created DESC LIMIT 50').all().map(row => ({ id: row.id, created: row.created, saved: !!row.saved, ...JSON.parse(row.summary) })),
@@ -723,7 +725,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (!deferConsensus) {
         await consensus.run({db,project,review,sessionId,signal,evidenceCache})
         if(input.autoFix===true&&!internalRepair&&repair.eligibility(db,review).eligible&&!repair.isRunning(project)&&
-          ![...runningRoles(db)].some(key=>key.startsWith(review.id+':'))) repaired=await repair.start({db,project,review,sessionId,signal})
+          ![...runningRoles(db)].some(key=>key.startsWith(review.id+':'))) repaired=await repair.start({db,project,review,sessionId,signal,requirements:input.requirements})
       }
       signal.throwIfAborted()
       return { ...details(db, file, review), outcomes, context:dependencyContext.stats,consensus:consensus.summary(db,review),...(repaired?{repair:repair.view(db,project,review,sessionId)}:{}) }
@@ -766,7 +768,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     const report=await consensus.run({db,project,review,sessionId,signal,evidenceCache})
     let repairStatus
     if(config.autoFix&&repair.eligibility(db,review).eligible&&!repair.isRunning(project)){
-      progress({phase:'repair'});repairStatus=(await repair.start({db,project,review,sessionId,signal})).status
+      progress({phase:'repair'});repairStatus=(await repair.start({db,project,review,sessionId,signal,requirements:task.prompt})).status
     }
     return {status:report.status==='completed'&&(!repairStatus||repairStatus==='completed')?'completed':'partial',reviewed,cacheHits,dependencyHits,methodHits,reportId:report.id,counts:report.counts,repairStatus}
   }
@@ -838,6 +840,9 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       review.id = digest([review.id, task.session_id, task.turn_seq])
       review.task = { session_id:task.session_id, turn_seq:task.turn_seq, turn_number:task.turn_number, prompt:task.prompt, status:task.status }
       review.requirements = report?.scenarios?.flatMap(s => s.checks) ?? []
+      review.validationScenarios=report?.repairScenarios??[]
+      review.validationScenarioError=report?.scenarioError??null
+      review.validationRunners=[...new Set((report?.steps??[]).map(step=>step.testRunner).filter(Boolean))]
       review.evals = report?.evals ?? []
       review.exactTraces = report?.exactTraces ?? []
       review.complete = review.complete && !report?.tree?.running

@@ -10,7 +10,7 @@ export const name='native-review-fixture'
 export const inject=['agents','subagents','agentPresets','llm','sessionQuery']
 export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario=false}) {
   const project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
-  const nativeReview=createNativeReviewers(ctx),reviewTasks=createReviewTaskManager(ctx), turnSeq=new Map(), steps=new Map(), responses=new Map(), fixStates=new Map(), toolsByChild={}, seenLive=[]
+  const nativeReview=createNativeReviewers(ctx),reviewTasks=createReviewTaskManager(ctx), turnSeq=new Map(), steps=new Map(), responses=new Map(), fixStates=new Map(), toolsByChild={}, seenLive=[],validationSeen=[]
   let parent, snapshot, result
   const tree=createAgentTree(ctx,{directory:join(directory,'tree'),projectFor:id=>({project,turnSeq:turnSeq.get(id)})})
   const review=createCodeReview({ctx,binary,nativeReview,reviewTasks,runtimeTraces:{},directory:join(directory,'review'),
@@ -70,7 +70,7 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
   })
   ctx.on('tools/result',async(exec,result)=>{
     if(exec.agent?.id&&nativeReview.isReviewer(exec.agent.id)) {
-      try {const value=JSON.parse(result.content?.find(block=>block.type==='text')?.text??'null');if(value)responses.set(exec.agent.id,value)}catch{}
+      try {const value=JSON.parse(result.content?.find(block=>block.type==='text')?.text??'null');if(value){responses.set(exec.agent.id,value);for(const record of value.records??[]){const validation=record.type==='repair-validation'?record.value:record.type==='review-metadata'?record.value?.repairValidation:null;if(validation)validationSeen.push({type:record.type,status:validation.testStatus,sessionId:exec.agent.id})}}}catch{}
     }
     if(!parent||!snapshot||!nativeReview.isReviewer(exec.agent?.id)||exec.callId!=='review-call-1'||toolsByChild[exec.agent.id]?.includes('graph_review_assessment')||toolsByChild[exec.agent.id]?.includes('graph_fix_context'))return
     const data=await review.handle(project,parent,{action:'review-progress',id:snapshot.id,path:'a.js'},new AbortController().signal)
@@ -118,7 +118,8 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
         reconciliation={cycle,report,tree:treeResult,priorReportId:priorReport.report?.id}
       }
       const priorRepair=loopScenario?await review.handle(project,parent,{action:'review-progress',id:final.repair.rounds[0].repairReviewId,path:'a.js'},signal):null
-      await writeFile(join(directory,'review-result.json'),JSON.stringify({result,execution,originalExecution,reReviewExecution,headers,cycleExecutions,priorRepair,parent,firstSessionId,secondSessionId,reReviewSnapshot:reReviewSnapshot?.id,reconciliation,toolsByChild,seenLive,final,source:await readFile(join(root,'a.js'),'utf8')}))
+      const priorValidation=loopScenario?(await review.handle(project,parent,{action:'summary',id:final.repair.rounds[0].repairReviewId},signal)).repairValidation:null
+      await writeFile(join(directory,'review-result.json'),JSON.stringify({result,execution,originalExecution,reReviewExecution,headers,cycleExecutions,priorRepair,priorValidation,lastValidation:reReviewSnapshot?.repairValidation,validationSeen,parent,firstSessionId,secondSessionId,reReviewSnapshot:reReviewSnapshot?.id,reconciliation,toolsByChild,seenLive,final,source:await readFile(join(root,'a.js'),'utf8')}))
     } catch(error) { await writeFile(join(directory,'review-result.json'),JSON.stringify({error:error.stack})) }
   },{global:true})
   ctx.effect(()=>async()=>{await review.dispose();await nativeReview.dispose();await tree.dispose()})

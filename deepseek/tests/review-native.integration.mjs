@@ -13,6 +13,7 @@ async function executeFixture(t,verifyRepair=false,loopScenario=false){
   await mkdir(root)
   const options={cwd:root,env:{PATH:process.env.PATH,HOME:directory,DSH_HOME:join(directory,'dsh'),DSH_TELEMETRY_DISABLED:'1',npm_config_offline:'true'},timeout:90000,maxBuffer:4*1024*1024}
   await writeFile(join(root,'a.js'),'export function a() { return 1 }\n')
+  if(loopScenario)await writeFile(join(root,'a.test.mjs'),"import test from 'node:test'; import assert from 'node:assert/strict'; import {a} from './a.js'; test('return contract',()=>assert.equal(a(),1))\n")
   await run('git',['init','-q'],options);await run('git',['add','.'],options)
   await run('git',['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','Initial'],options)
   await writeFile(join(root,'a.js'),'export function a() { return 2 }\n')
@@ -77,11 +78,14 @@ test('native Fixer applies proposals and verification reviewers reassess the act
 
 
 test('native review loops until previous confirmed findings and new regressions are verified fixed',async t=>{
-  const {result,headers,cycleExecutions,priorRepair,final,source,parent,error}=await executeFixture(t,true,true)
+  const {result,headers,cycleExecutions,priorRepair,priorValidation,lastValidation,validationSeen,final,source,parent,error}=await executeFixture(t,true,true)
   assert.equal(error,undefined,error)
   const repair=final.repair
   assert.equal(repair.status,'completed',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,2)
   assert.equal(repair.rounds.length,2);assert.equal(repair.rounds[0].verified,0);assert.equal(repair.rounds[0].newConfirmed,1);assert.equal(repair.rounds[0].remaining,2);assert.equal(repair.rounds[1].verified,2)
+  assert.equal(priorValidation.tests[0].runner,'node');assert.equal(priorValidation.testStatus,'fail',JSON.stringify(priorValidation));assert.equal(lastValidation.testStatus,'pass',JSON.stringify(lastValidation))
+  assert.ok(priorValidation.evals.every(check=>check.status==='pass'));assert.ok(lastValidation.evals.every(check=>check.status==='pass'))
+  assert.ok(validationSeen.some(item=>item.status==='fail'&&item.type==='repair-validation'));assert.ok(validationSeen.some(item=>item.status==='fail'&&item.type==='review-metadata'));assert.ok(validationSeen.some(item=>item.status==='pass'&&item.type==='repair-validation'));assert.ok(validationSeen.some(item=>item.status==='pass'&&item.type==='review-metadata'))
   assert.equal(source,'export function a() { return 1 }\n')
   assert.ok(result.findings.every(finding=>finding.state==='resolved'));assert.ok(priorRepair.findings.every(finding=>finding.state==='resolved'))
   const cycles=final.automation.cycles

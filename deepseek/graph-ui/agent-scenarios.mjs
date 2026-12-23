@@ -228,6 +228,29 @@ export function evaluateScenarios({ report, comparison, capture, promptHash }) {
   })
 }
 
+// A repair evaluates the captured acceptance conditions against the patched
+// artifact, not a second run of the original agent prompt or its time budget.
+export function evaluateRepairScenarios({definitions,graph,complete,cycles,tests}) {
+  const links=complete?indexLinks(graph,definitions):null,byRunner=Map.groupBy(tests,test=>test.runner)
+  return definitions.map(item=>{
+    const checks=[]
+    if(item.noNewCycles)checks.push({...cycles,id:'new-cycles'})
+    for(const [kind,rows] of [['expected',item.expectedLinks??[]],['forbidden',item.forbiddenLinks??[]]])for(const [index,{source,target,relation}] of rows.entries()){
+      const present=links?.has(linkKey({source,target,relation}))
+      checks.push({id:`${kind}-${index}`,title:kind==='expected'?'Required dependency':'Forbidden dependency',status:!links?'unknown':present===(kind==='expected')?'pass':'fail',summary:`${source} → ${target}${links?(present?' · present':' · absent'):' · graph unavailable'}`,evidence:[{path:source,target}]})
+    }
+    for(const runner of item.tests??[]){
+      const results=byRunner.get(runner)??[]
+      const status=!results.length?'unknown':results.some(result=>result.status==='fail')?'fail':results.every(result=>result.status==='pass')?'pass':'unknown'
+      checks.push({id:'test-'+runner,title:'Test runner · '+runner,status,summary:results.length?`${results.filter(result=>result.status==='pass').length}/${results.length} test runs passed on the repaired source.`:'No test execution was available for this runner.',evidence:results.map(result=>({testId:result.id}))})
+    }
+    if(Object.values(item.budgets??{}).some(limit=>limit!==undefined))checks.push({id:'agent-budgets',title:'Original agent execution budgets',status:'not-applicable',summary:'Agent execution budgets are measured on the originating task, not a repair validation.',evidence:[]})
+    const applicable=checks.filter(check=>check.status!=='not-applicable')
+    const status=!applicable.length?'not-applicable':applicable.some(check=>check.status==='fail')?'fail':applicable.every(check=>check.status==='pass')?'pass':'unknown'
+    return {id:item.id,version:item.version,revision:item.revision,fingerprint:item.fingerprint,suite:'repair-validation/1',status,checks}
+  })
+}
+
 export function aggregateScenarios(results) {
   const groups = new Map()
   for (const { id, version, revision, fingerprint, suite, comparable, status, durationMs } of results) {
