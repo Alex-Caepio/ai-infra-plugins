@@ -27,15 +27,19 @@ function download(data, filename='graph-map-review.json') {
 function ratio(value) { return !value || !value.total ? 'Unknown' : (100 * value.covered / value.total).toFixed(1) + '%' }
 function exact(value) { return value == null || !Number.isFinite(value) ? '—' : Number(value).toFixed(1) }
 
-const cycleBusy = review => review.automation?.activeCycle ||
-  ['starting','queued','running'].includes(review.automation?.status) ||
+const cycleRunning = automation => ['starting','queued','running'].includes(automation?.status)
+const cycleBusy = review => review.automation?.activeCycle || cycleRunning(review.automation) ||
   review.consensusJob?.status === 'running' || review.consensus?.status === 'running'
 const pendingRepair = review => ['running','awaiting-approval','awaiting-review'].includes(review.repair?.status)
 
-export function reviewLaunch(review) {
-  if (!review?.files.length) return { hint: 'No changes to review. Choose another comparison.' }
+export function reviewLaunch(review, allowLastCommit = false) {
+  if (!review) return { hint: 'Compare the selected revisions first.' }
   if (cycleBusy(review)) return { hint: 'A review is already running for this comparison.' }
   if (pendingRepair(review)) return { hint: 'Finish the pending fixes or re-review them from the final report.' }
+  if (!review.files.length) {
+    if (allowLastCommit && review.head === 'work') return { recapture: true, hint: 'Start AI review will check the latest commit if the working tree is still clean.' }
+    return { hint: 'No changes to review. Choose another comparison.' }
+  }
   const available = review.metrics ? review.metrics.files - review.metrics.unknownDiffs : review.files.filter(file => file.diffAvailable).length
   if (!available) return { hint: 'No source diffs are available. Choose a Git comparison or a task with captured source.' }
   const count = Math.min(available, review.automatic?.limit ?? 3)
@@ -249,7 +253,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   let controller, operation, diagramController, review, selected, currentDetail, impact, offset = 0, selectedLine, selectedMethod
   let tasks = [], focusFile, graphFrame, fitPending = false, cards = new Map(), expanded = new Map(), activeTab = 'findings'
   let reportSelection=''
-  let ready = false, loading = false, launching = false
+  let ready = false, loading = false, launching = false, allowLastCommit = false
   let fixSelection, approvals, comparison, repairRequest = false, reportRequest = 0
   let observed, generation = 0, itemLimit = 200, reviewPoll, progressKey, graphFindings = [], lineFindings = null, findingPaths = new Map(), reviewing = new Set()
   const inert = new Map()
@@ -263,8 +267,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   function reportError(error) { if (isActive() && error?.name !== 'AbortError') message(error.message, true) }
   function run(fn) { return (...args) => Promise.resolve().then(() => fn(...args)).catch(reportError) }
   function refreshLaunch() {
-    const launch = ready ? reviewLaunch(review) : { hint: 'Compare the selected revisions first.' }
-    start.disabled = !launch.request || launching || reviewing.size > 0
+    const launch = reviewLaunch(ready ? review : null, allowLastCommit)
+    start.disabled = !(launch.request || launch.recapture) || launching || reviewing.size > 0
     start.textContent = launching ? 'Starting review…' : 'Start AI review'
     start.title = launch.hint
     compare.disabled = loading || launching
@@ -272,7 +276,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   }
   async function startReview() {
     if (!isActive() || launching || !ready || reviewing.size) return
-    const { request, hint } = refreshLaunch()
+    const { request, hint, recapture } = refreshLaunch()
+    if (recapture) return load({ launch: true })
     if (!request) { message(hint); return }
     const version = generation, signal = controller.signal
     launching = true
@@ -372,8 +377,23 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
         fields = { task: { session_id: task.session_id, turn_seq: task.turn_seq } }
         if (step.value) fields.step = Number(step.value)
       } else if (source.value === 'pr') fields = { pull: Number(pull.value) }
-      const result = linked??await post({ action: 'open', ...fields }, signal)
+      const defaultGit = !linked && fields.base === 'HEAD' && fields.head === 'work'
+      const useLatest = defaultGit && document.documentElement.dataset.cleanReview === 'last-commit'
+      if (launch && useLatest) fields.lastCommitIfClean = true
+      let result = linked??await post({ action: 'open', ...fields }, signal)
       if (signal.aborted || version !== generation) return
+      // An already running Codex host can serve the updated UI before it
+      // understands lastCommitIfClean. Pin both refs to its captured HEAD.
+      if (fields.lastCommitIfClean && reviewLaunch(result, true).recapture) {
+        message('Working tree clean. Loading the latest commit…')
+        result = await post({ action: 'open', base: result.base + '^', head: result.base }, signal)
+      }
+      if (signal.aborted || version !== generation) return
+      allowLastCommit = useLatest && !launch
+      if (fields.lastCommitIfClean && result.head !== 'work') {
+        base.value = result.base
+        target.value = result.head
+      }
       review = result; currentDetail=undefined; reportSelection=''; graphFindings=[];lineFindings=null; progressKey=undefined; expanded.clear(); selectedLine = undefined; selectedMethod=undefined; offset = 0; fitPending=true
       fixSelection=undefined;resetApprovals()
       if (linked) {
@@ -397,7 +417,9 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       else {
         impact=undefined; columns.replaceChildren(); linksLayer.replaceChildren(); detail.replaceChildren()
         impactLabel.textContent = 'No changed files in this comparison.'
-        if (!linked && fields.base === 'HEAD' && fields.head === 'work') {
+        if (allowLastCommit) {
+          impactLabel.textContent = 'Your working tree matches HEAD. Start AI review will check the latest commit against its first parent.'
+        } else if (defaultGit && !useLatest) {
           impactLabel.textContent = 'Your working tree matches HEAD.'
           impactLabel.append(el('span', 'review-muted', 'Review the latest commit against its first parent, or choose another comparison above.'), action('Review last commit', () => {
             source.value = 'git'; switchSource()
@@ -411,7 +433,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       ready = true
       if (launch) await startReview()
     } catch (error) {
-      if (!signal.aborted && launch && base.value === 'HEAD^' && /rev-parse/.test(error.message)) {
+      if (!signal.aborted && launch && /rev-parse.*\^\^\{commit\}/.test(error.message)) {
         message('The parent of HEAD is unavailable. Choose a different base revision.', true)
       } else if (!signal.aborted) reportError(error)
     }
@@ -427,7 +449,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       review.task ? 'Task #' + review.task.turn_number + (review.step ? ' · Replay step ' + review.step : '') :
       review.base.slice(0, 12) + ' → ' + (review.head === 'work' ? 'Working tree (captured)' : review.head.slice(0, 12))
     message(revision + ' · ' + (review.complete ? 'Static graph snapshot' : 'Partial graph / omitted source') + (review.omitted ? ' · ' + review.omitted + ' files unavailable' : '') +
-      (review.pr ? ' · PR #' + review.pr.number : '') + ' · ' + reviewLaunch(review).hint)
+      (review.pr ? ' · PR #' + review.pr.number : '') + ' · ' + reviewLaunch(review, allowLastCommit).hint)
   }
   function visibleFiles() {
     const q = search.value.toLowerCase()
@@ -818,25 +840,30 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   }
   let polling = false
   async function pollReview() {
-    if (polling || !isActive() || !review || !selected || currentDetail?.path!==selected) return
+    if (polling || !isActive() || !ready || !review || !selected || currentDetail?.path!==selected) return
     const id=review.id,path=selected,version=generation
     polling=true
     try {
       const progress=await call('review-progress',{path})
-      if (!isActive() || generation!==version || review.id!==id || selected!==path) return
+      if (!isActive() || !ready || generation!==version || review.id!==id || selected!==path) return
       const signature=JSON.stringify(progress)
       if (signature===progressKey) return
       progressKey=signature; graphFindings=progress.graphFindings??[]
       const {graphFindings:_,fileCounts,lineCounts,...updates}=progress
       lineFindings=new Map(lineCounts?.map(row=>[row.key,row.count])??[])
       const previousJob=currentDetail.job?.status
+      const wasRunning=cycleRunning(review.automation)
       const previousConsensus=JSON.stringify([review.consensus,review.consensusJob,review.repair,review.automation])
       review.consensus=updates.consensus;review.consensusJob=updates.consensusJob;review.repair=updates.repair;review.automation=updates.automation
       const changedConsensus=previousConsensus!==JSON.stringify([review.consensus,review.consensusJob,review.repair,review.automation])
-      if(updates.automation&&['queued','running'].includes(updates.automation.status))message('Separate Code Review · '+updates.automation.status+(updates.automation.currentPath?' · '+updates.automation.currentPath:''))
       if (updates.job?.status && previousJob!==updates.job.status) {
         message(updates.job.error??('Native AI review · '+updates.job.status),updates.job.status==='error')
         if (updates.job.status!=='running') void updateSummary().catch(reportError)
+      }
+      const cycle=updates.automation
+      if (cycle && (wasRunning || cycleRunning(cycle))) {
+        const detail=cycleRunning(cycle) ? cycle.currentPath : cycle.error || cycle.summary?.error
+        message('Separate Code Review · '+cycle.status+(detail?' · '+detail:''), !cycleRunning(cycle) && cycle.status!=='completed')
       }
       const counts=new Map(fileCounts?.map(row=>[row.path,row.count])??[])
       let changedCounts=false,totalFindings=0

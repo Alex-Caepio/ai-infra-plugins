@@ -99,8 +99,59 @@ async function fixture(t,{finding}={}) {
     assert.ok(!JSON.stringify([review.task,events.sessions(),await events.sessionQuery.listEvents(id)]).includes(prompt))
     return {calls:[...calls],result:review.automation}
   }
-  return {cycle,service,project,signal,events,file,input,calls,reports}
+  return {cycle,service,project,signal,events,file,input,calls,reports,git}
 }
+
+test('one-click review on a clean checkout runs the last commit in its own Codex chat',async t=>{
+  const {service,project,signal,events,file,input,calls,git}=await fixture(t)
+  const id=randomUUID()
+  events.ensureSession(id)
+  await writeFile(input,JSON.stringify({model:'model-a'}))
+  const call=body=>service.handle(project,id,body,signal)
+  const compare={action:'open',base:'HEAD',head:'work'}
+  const quick={...compare,lastCommitIfClean:true}
+  const rev=ref=>git('rev-parse',ref).toString().trim()
+  const initial=rev('HEAD')
+  await writeFile(file,'function round(x) { return Math.round(x) }\n')
+  git('-c','user.name=Test','-c','user.email=test@example.com','commit','-qam','Round values')
+  const latest=rev('HEAD')
+  assert.equal((await call(compare)).files.length,0)
+  assert.equal((await call({...quick,base:latest})).files.length,0)
+  const snapshot=await call(quick)
+  assert.equal(snapshot.base,initial)
+  assert.equal(snapshot.head,latest)
+  assert.deepEqual(snapshot.files.map(file=>file.path),['calc.js'])
+  assert.equal(snapshot.id,(await call({action:'open',base:'HEAD^',head:'HEAD'})).id)
+  assert.equal(calls.length,0)
+  const created=await call(reviewLaunch(snapshot).request)
+  assert.notEqual(created.reviewSessionId,id)
+  assert.equal(events.session(created.reviewSessionId).threadId,created.reviewSessionId)
+  await t.waitFor(async()=>{
+    const linked=await service.handle(project,created.reviewSessionId,{action:'linked-review'},signal)
+    assert.equal(linked.id,snapshot.id)
+    assert.equal(linked.automation.status,'completed')
+  },{timeout:10000})
+  assert.ok(calls.length>0)
+})
+
+test('one-click review never falls back past an empty commit or over local changes',async t=>{
+  const {service,project,signal,events,file,calls,git}=await fixture(t)
+  const id=randomUUID()
+  events.ensureSession(id)
+  const quick=()=>service.handle(project,id,{action:'open',base:'HEAD',head:'work',lastCommitIfClean:true},signal)
+  await assert.rejects(quick(),/first parent/)
+  git('-c','user.name=Test','-c','user.email=test@example.com','commit','--allow-empty','-qm','Empty')
+  const empty=await quick()
+  assert.equal(empty.head,git('rev-parse','HEAD').toString().trim())
+  assert.equal(reviewLaunch(empty).request,undefined)
+  await writeFile(file,'function round(x) { return Math.floor(x) }\n')
+  git('add','calc.js')
+  await writeFile(join(project.root,'extra.js'),'export const extra = 1\n')
+  const dirty=await quick()
+  assert.equal(dirty.head,'work')
+  assert.deepEqual(dirty.files.map(file=>file.path).sort(),['calc.js','extra.js'])
+  assert.equal(calls.length,0)
+})
 
 test('Start AI review creates a new Codex task for the displayed Git snapshot with automatic review off',async t=>{
   const {service,project,signal,events,file,input,calls}=await fixture(t)

@@ -295,17 +295,38 @@ async function archiveSources(directory, snapshotRoot, entries, paths, signal) {
   }
 }
 
-async function compare({ root, binary, base, head, signal, baseline, terminal, sourceDirectory }) {
+function unchanged(a, b) {
+  if (!a || !b || a.mode !== b.mode) return false
+  if (a.unsupported || b.unsupported) return a.unsupported && b.unsupported && !!a.oid && a.oid === b.oid
+  return a.digest === b.digest
+}
+
+async function compare({ root, binary, base, head, signal, baseline, terminal, sourceDirectory, lastCommitIfClean }) {
   if ((await git(root, ['rev-parse', '--show-toplevel'], signal)).stdout.trimEnd() !== root) throw new Error('Select the Git repository root for Review Mode.')
-  const baseId = baseline ? 'task-before:' + baseline.fingerprint : await revision(root, base, signal)
-  const headId = head === 'work' ? 'work' : await revision(root, head, signal)
+  let baseId = baseline ? 'task-before:' + baseline.fingerprint : await revision(root, base, signal)
+  let headId = head === 'work' ? 'work' : await revision(root, head, signal)
   const temp = await realpath(await mkdtemp(join(tmpdir(), 'graph-review-')))
   try {
-    const beforeRoot = baseline?.directory ?? join(temp, 'before'), afterRoot = terminal?.directory ?? join(temp, 'after')
+    let beforeRoot = baseline?.directory ?? join(temp, 'before'), afterRoot = terminal?.directory ?? join(temp, 'after')
     if (!baseline) await mkdir(beforeRoot)
     if (!terminal) await mkdir(afterRoot)
-    const left = baseline ?? await materialize(root, beforeRoot, baseId, signal)
-    const right = terminal ?? await materialize(root, afterRoot, headId, signal)
+    let left = baseline ?? await materialize(root, beforeRoot, baseId, signal)
+    let right = terminal ?? await materialize(root, afterRoot, headId, signal)
+    // Decide from the captured files before indexing. Reuse the pinned HEAD
+    // as the new right side even if the branch moves during graph construction.
+    if (lastCommitIfClean && left.entries.size === right.entries.size &&
+        [...left.entries].every(([path, entry]) => unchanged(entry, right.entries.get(path)))) {
+      const parents = await git(root, ['rev-list', '--parents', '-1', baseId], signal)
+      const parent = parents.stdout.trim().split(' ')[1]
+      if (!validOid(parent)) throw new Error('The latest commit has no available first parent. Choose another comparison.')
+      headId = baseId
+      afterRoot = beforeRoot
+      right = left
+      baseId = parent
+      beforeRoot = join(temp, 'parent')
+      await mkdir(beforeRoot)
+      left = await materialize(root, beforeRoot, baseId, signal)
+    }
     const emptyGraph = { files: [], links: [], symbols: [], sites: [], complete: false }
     const before = await graph(binary, beforeRoot, join(temp, 'state-before'), signal).catch(() => emptyGraph)
     signal.throwIfAborted()
@@ -318,8 +339,7 @@ async function compare({ root, binary, base, head, signal, baseline, terminal, s
     let budget = maxChangedText
     for (const path of [...new Set([...left.entries.keys(), ...right.entries.keys()])].sort()) {
       const a = left.entries.get(path), b = right.entries.get(path)
-      if (a && b && !a.unsupported && !b.unsupported && a.digest === b.digest && a.mode === b.mode) continue
-      if (a?.unsupported && b?.unsupported && a.oid && a.oid === b.oid && a.mode === b.mode) {
+      if (unchanged(a, b)) {
         if (a.binary || b.binary) unchangedBinaries++
         continue
       }

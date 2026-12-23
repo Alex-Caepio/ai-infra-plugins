@@ -388,7 +388,8 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       }
       let pr
       if (input.pull != null) pr = await loadPull(project.root, input.pull, signal)
-      const key = JSON.stringify([project.id, input.task, input.step, pr?.mergeBase ?? input.base, pr?.head ?? input.head, pr?.number])
+      const lastCommitIfClean = !pr && !input.task && input.lastCommitIfClean === true && input.base === 'HEAD' && input.head === 'work'
+      const key = JSON.stringify([project.id, input.task, input.step, pr?.mergeBase ?? input.base, pr?.head ?? input.head, pr?.number, lastCommitIfClean])
       if (building.has(key)) throw new Error('Review is already being prepared.')
       const controller = new AbortController()
       const control = AbortSignal.any([signal, controller.signal])
@@ -396,7 +397,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       try {
         const review = input.task
           ? reviewTask({ ...await taskFor(project, sessionId, input.task, control), step: input.step })
-          : await buildReviewSnapshot({ root: project.root, binary, base: pr?.mergeBase ?? input.base ?? 'HEAD', head: pr?.head ?? input.head ?? 'work', sourceDirectory:sourcesFor(project) }, control)
+          : await buildReviewSnapshot({ root: project.root, binary, base: pr?.mergeBase ?? input.base ?? 'HEAD', head: pr?.head ?? input.head ?? 'work', lastCommitIfClean, sourceDirectory:sourcesFor(project) }, control)
         control.throwIfAborted()
         if (pr) {
           review.pr = pr

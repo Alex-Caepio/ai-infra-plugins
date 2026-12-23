@@ -19,12 +19,27 @@ const finding = {
   consensus:{id:'group',status:'confirmed'},
 }
 
-test('only Codex graph assets identify read-only chat',t=>{
+test('only Codex graph assets opt into read-only chat and last-commit review',t=>{
   const dir=mkdtempSync(join(tmpdir(),'review-actions-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
   for (const codex of [true,false]) {
     stageGraphAssets(dir,{codex})
-    assert.equal(readFileSync(join(dir,'index.html'),'utf8').includes('data-chat-access="read-only"'),codex)
+    const html=readFileSync(join(dir,'index.html'),'utf8')
+    assert.equal(html.includes('data-chat-access="read-only"'),codex)
+    assert.equal(html.includes('data-clean-review="last-commit"'),codex)
+  }
+})
+
+test('an empty default preview recaptures on Start instead of scheduling an empty snapshot',()=>{
+  const clean={id:'empty',files:[],head:'work'}
+  const plan=mode.reviewLaunch(clean,true)
+  assert.equal(plan.recapture,true)
+  assert.equal(plan.request,undefined)
+  assert.equal(mode.reviewLaunch(clean).recapture,undefined)
+  for(const other of [{head:'commit'},{automation:{activeCycle:true}},{repair:{status:'awaiting-review'}}]){
+    const blocked=mode.reviewLaunch({...clean,...other},true)
+    assert.equal(blocked.recapture,undefined)
+    assert.equal(blocked.request,undefined)
   }
 })
 
