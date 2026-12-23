@@ -22,7 +22,7 @@ async function executeFixture(t,verifyRepair=false){
   return JSON.parse(await readFile(join(directory,'review-result.json'),'utf8'))
 }
 test('native reviewers report live, peer-review each other and reconcile duplicates in the execution tree',async t=>{
-  const {result,execution,toolsByChild,seenLive,final,error}=await executeFixture(t)
+  const {result,execution,originalExecution,headers,parent,firstSessionId,reconciliation,toolsByChild,seenLive,final,error}=await executeFixture(t)
   assert.equal(error,undefined)
   assert.equal(result.outcomes.length,7)
   assert.ok(result.outcomes.every(item=>item.status==='completed'),JSON.stringify(result.outcomes))
@@ -41,6 +41,9 @@ test('native reviewers report live, peer-review each other and reconcile duplica
   assert.equal(seenLive.length,7)
   assert.ok(seenLive.every(item=>item.finding&&item.status==='running'),JSON.stringify(seenLive))
   assert.equal(execution.count,15)
+  assert.notEqual(reconciliation.cycle.reviewSessionId,firstSessionId);assert.notEqual(reconciliation.cycle.reviewSessionId,parent);assert.equal(reconciliation.report.job.status,'completed')
+  assert.equal(reconciliation.tree.count,8);assert.equal(reconciliation.report.automation.kind,'reconcile');assert.equal(reconciliation.report.automation.cycleNumber,2);assert.equal(reconciliation.priorReportId,final.report.id)
+  assert.equal(originalExecution.count,0);assert.notEqual(firstSessionId,parent);assert.equal(headers[0].id,firstSessionId);assert.ok(!headers[0].isSeeded);assert.equal(headers[0].parentSession,undefined)
   const peers=new Set(final.report.runs.map(run=>run.childSessionId))
   for(const branch of execution.runs) {
     assert.ok(children.has(branch.sessionId)||peers.has(branch.sessionId))
@@ -53,16 +56,21 @@ test('native reviewers report live, peer-review each other and reconcile duplica
 })
 
 test('native Fixer applies proposals and verification reviewers reassess the actual repair in the execution tree',async t=>{
-  const {result,execution,toolsByChild,final,source,error}=await executeFixture(t,true)
+  const {result,execution,originalExecution,reReviewExecution,headers,parent,firstSessionId,secondSessionId,reReviewSnapshot,toolsByChild,final,source,error}=await executeFixture(t,true)
   assert.equal(error,undefined)
   const repair=final.repair
   assert.equal(repair.status,'completed',JSON.stringify(repair));assert.equal(repair.applied,true)
   assert.equal(source,'export function a() { return 1 }\n')
   assert.equal(repair.outcomes[0].status,'verified-fixed');assert.equal(repair.verifiers.length,3);assert.equal(repair.regression.openFindings,0)
   assert.equal(result.findings[0].state,'resolved')
-  assert.equal(execution.count,6+repair.verifiers.length+repair.regression.plan.plannedCalls,JSON.stringify(execution.runs.map(run=>({name:run.name,status:run.status}))))
+  assert.equal(originalExecution.count,0);assert.notEqual(firstSessionId,parent);assert.notEqual(secondSessionId,firstSessionId);assert.notEqual(secondSessionId,parent)
+  assert.equal(execution.count,6,JSON.stringify(execution.runs.map(run=>({name:run.name,status:run.status}))))
+  assert.equal(reReviewExecution.count,repair.verifiers.length+repair.regression.plan.plannedCalls)
+  assert.equal(repair.reReviewTask.cycleNumber,2);assert.equal(repair.reReviewTask.status,'completed');assert.equal(repair.regression.reviewSessionId,secondSessionId)
+  assert.equal(reReviewSnapshot,repair.repairReviewId);assert.deepEqual(final.automation.cycles.map(cycle=>cycle.reviewSessionId),[firstSessionId,secondSessionId])
+  assert.deepEqual(headers.map(header=>header.id),[firstSessionId,secondSessionId]);assert.ok(headers.every(header=>!header.isSeeded&&!header.parentSession))
   const fixer=execution.runs.find(run=>run.sessionId===repair.fixer.childSessionId)
   assert.equal(fixer.status,'completed');assert.ok(fixer.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_edit')))
   assert.deepEqual(toolsByChild[fixer.sessionId].sort(),['graph_fix_context','graph_fix_create','graph_fix_edit','graph_fix_finish','graph_fix_read'])
-  for(const verifier of repair.verifiers){const child=execution.runs.find(run=>run.sessionId===verifier.childSessionId);assert.ok(child);assert.equal(child.status,'completed');assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_review_report')))}
+  for(const verifier of repair.verifiers){const child=reReviewExecution.runs.find(run=>run.sessionId===verifier.childSessionId);assert.ok(child);assert.equal(child.status,'completed');assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_review_report')))}
 })

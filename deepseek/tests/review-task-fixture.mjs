@@ -44,7 +44,7 @@ export function apply(ctx,{directory,binary,root,web=false}){
     try{
       task={session_id:parent,turn_seq:turns.get(parent),turn_number:turn,prompt:'Adjust the return value',status:'completed'}
       project.modelSelection=agent.model.current()
-      await service.handle(project,parent,{action:'settings',capture:true,models:true,limit:3,separateTask:true,smartReview:true,useCache:true},signal)
+      await service.handle(project,parent,{action:'settings',capture:true,models:true,limit:3,separateTask:false,smartReview:true,useCache:true},signal)
       await service.beginTask(project,parent,turn,signal)
       await writeFile(join(root,'a.js'),'export function a(){return 2}\n')
       await service.checkpointTask(project,parent,turn,signal)
@@ -59,7 +59,8 @@ export function apply(ctx,{directory,binary,root,web=false}){
       await service.handle(project,parent,{action:'start-review-task',id:snapshot.id},signal)
       const second=await waitReport(signal),secondTree=await tree.read(project,{session_id:second.automation.reviewSessionId,turn_seq:turns.get(second.automation.reviewSessionId)},signal,[])
       const previousLink=await service.handle(project,firstId,{action:'linked-review'},signal)
-      await writeFile(join(directory,'review-task-result.json'),JSON.stringify({first,second,execution,originalTree,secondTree,linked:{id:linked?.id,previousId:previousLink?.id},header,parent,snapshotId:snapshot.id,workspaceSessions:workspace?[...workspace.sessionIds]:undefined}))
+      const previousReport=await service.handle(project,firstId,{action:'review-report',id:snapshot.id},signal)
+      await writeFile(join(directory,'review-task-result.json'),JSON.stringify({first,second,execution,originalTree,secondTree,linked:{id:linked?.id,previousId:previousLink?.id,previousCycle:previousLink?.automation?.cycleNumber,previousReport:previousReport.report?.id},header,parent,snapshotId:snapshot.id,workspaceSessions:workspace?[...workspace.sessionIds]:undefined}))
     }catch(error){await writeFile(join(directory,'review-task-result.json'),JSON.stringify({error:error.stack}))}
   },{global:true})
   if(web)ctx.inject(['sessionController','workspaceRegistry'],scope=>{

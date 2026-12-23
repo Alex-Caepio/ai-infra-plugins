@@ -33,7 +33,7 @@ function snapshotChanges(before,after,changes) {
   return unexpected
 }
 
-export function createReviewRepair({binary,nativeReview,consensus,launchReviewer,loadEvidence,saveSnapshot,reviewPatch,sourceDirectory}) {
+export function createReviewRepair({binary,nativeReview,consensus,launchReviewer,loadEvidence,saveSnapshot,reviewPatch,runReviewCycle,sourceDirectory}) {
   const active=new Map(),lifetime=new AbortController(),cache=new WeakMap()
   function records(db){if(!cache.has(db))cache.set(db,new Map());return cache.get(db)}
   function remember(db,id,record){const entries=records(db);entries.delete(id);entries.set(id,record);while(entries.size>8)entries.delete(entries.keys().next().value)}
@@ -203,9 +203,21 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       for(const role of previousRoles)if(roles.length<2&&!roles.includes(role))roles.push(role)
       for(const role of ['logic','tests'])if(roles.length<2&&!roles.includes(role))roles.push(role)
       record.verificationScope={total:issues.length,selected:targetIssues.length,skipped:issues.length-targetIssues.length,roles,changedFiles:[...changedPaths]};save(db,record)
-      const verificationResult=await verification({project,sessionId,review,repair,baseline,terminal,record,control,db,roles,targetIssues})
-      record.outcomes=verificationResult.outcomes;record.phase='regression-review';save(db,record)
-      record.regression=await reviewPatch({project,sessionId,review:repair,roles,signal:control});save(db,record)
+      // One independent re-review cycle owns both checks against the applied
+      // patch: verification of confirmed findings and regression analysis.
+      async function verifyAndReview({sessionId:reviewSessionId,signal:reviewControl,progress=()=>{}}){
+        progress({phase:'verification'})
+        const verificationResult=await verification({project,sessionId:reviewSessionId,review,repair,baseline,terminal,record,control:reviewControl,db,roles,targetIssues})
+        record.outcomes=verificationResult.outcomes;record.phase='regression-review';save(db,record)
+        progress({phase:'regression-review'})
+        record.regression=await reviewPatch({project,sessionId:reviewSessionId,review:repair,roles,signal:reviewControl,progress});save(db,record)
+        return {status:verificationResult.partial||!record.regression.complete?'partial':'completed',verificationResult,regression:record.regression,reportId:record.regression.reportId,counts:record.regression.counts}
+      }
+      const checked=runReviewCycle?await runReviewCycle({db,project,review,repair,sessionId,signal:control,execute:verifyAndReview,onUpdate:cycle=>{
+        record.reReviewTask={cycleId:cycle.cycleId,cycleNumber:cycle.cycleNumber,reviewSessionId:cycle.reviewSessionId,status:cycle.status,error:cycle.error??null};save(db,record)
+      }}):await verifyAndReview({sessionId,signal:control})
+      const {verificationResult}=checked
+      if(checked.reviewSessionId){record.regression.reviewSessionId=checked.reviewSessionId;save(db,record)}
       // Do not attribute a verification to a working tree that subsequently
       // changed or overwrite a human decision made while the fixer was active.
       finalCapture=await captureReviewWorkspace(project.root,control)

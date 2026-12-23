@@ -38,5 +38,6 @@ for(const web of [false,true])test(`automatic task review creates a fresh native
   assert.equal(result.originalTree.count,0)
   assert.notEqual(second.reviewSessionId,first.reviewSessionId);assert.equal(second.cacheHits,second.plan.plannedCalls);assert.equal(result.secondTree.count,0)
   assert.ok(second.dependencyHits>=1)
+  assert.equal(first.cycleNumber,1);assert.equal(second.cycleNumber,2);assert.equal(result.linked.previousCycle,1);assert.equal(result.linked.previousReport,first.summary.reportId);assert.deepEqual(second.cycles.map(cycle=>cycle.reviewSessionId),[first.reviewSessionId,second.reviewSessionId])
   if(web)for(const id of [result.parent,first.reviewSessionId,second.reviewSessionId])assert.ok(result.workspaceSessions.includes(id),`Missing native workspace session ${id}`)
 })

@@ -625,13 +625,23 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   }
   function renderAutomation(content,data) {
     if(!data)return
-    const section=el('section','review-automation-panel');section.append(el('strong','','Separate Code Review task'),badge(data.status,data.status==='completed'?'added':'finding'))
+    const section=el('section','review-automation-panel');section.append(el('strong','',`Code Review cycle #${data.cycleNumber??1}${data.kind==='re-review'?' · Verify fixes':data.kind==='reconcile'?' · Reconcile findings':''}`),badge(data.status,data.status==='completed'?'added':'finding'))
     const plan=data.plan
     if(plan)section.append(el('p','',`${data.reviewed??0} / ${plan.selected?.length??0} prioritized files · ${plan.plannedCalls??0} selected reviewer calls (all roles: ${plan.allRoleCalls??0})`),el('small','review-muted',`${data.cacheHits??0} reused reviewer results · ${data.dependencyHits??0} reused dependency contexts · ${data.methodHits??0} reused method analyses`))
     if(data.currentPath)section.append(el('small','review-muted','Reviewing '+data.currentPath))
     if(data.error)section.append(el('p','review-muted',data.error))
     if(data.reviewSessionId&&data.reviewSessionId!==sessionId)section.append(action('Open Code Review task',()=>openReviewTask(data.reviewSessionId)))
     if(data.reviewSessionId===sessionId&&data.sourceSessionId!==sessionId)section.append(action('Open source task',()=>openReviewTask(data.sourceSessionId)))
+    if(data.cycles?.length>1){
+      const history=el('details','review-report-audit');history.open=true;history.append(el('summary','','Review cycles'))
+      for(const cycle of data.cycles){
+        const row=el('div','review-report-original');row.append(el('strong','',`#${cycle.cycleNumber} · ${cycle.kind==='re-review'?'Verify fixes':cycle.kind==='reconcile'?'Reconcile findings':'Code Review'}`),badge(cycle.status,cycle.status==='completed'?'added':'finding'))
+        if(cycle.reviewSessionId&&cycle.reviewSessionId!==sessionId)row.append(action('Open task',()=>openReviewTask(cycle.reviewSessionId),'review-link'))
+        if(cycle.reviewSessionId===sessionId)row.append(el('small','review-muted','Current task'))
+        history.append(row)
+      }
+      section.append(history)
+    }
     if(plan?.files?.length){const list=el('details','review-report-audit');list.append(el('summary','','Risk-based review plan'));for(const file of plan.files) {const row=el('div','review-report-original');row.append(el('strong','',file.path),badge(file.risk+' risk',file.risk==='high'?'finding':'affected'),el('small','review-muted',file.reasons.join(' · ')),el('small','review-muted',file.roles.join(', ')));list.append(row)}section.append(list)}
     content.append(section)
   }
@@ -674,6 +684,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if(repair.changes?.length)section.append(el('small','review-muted',repair.changes.length+' applied files · '+repair.changes.map(change=>change.path).join(', ')))
     if(repair.externalChanges?.length)section.append(el('small','review-muted','Concurrent workspace changes · '+repair.externalChanges.join(', ')))
     if(repair.repairReviewId)section.append(action('Open repair diff',run(()=>openReviewSnapshot(repair.repairReviewId))))
+    if(repair.reReviewTask){const cycle=repair.reReviewTask;section.append(el('small','review-muted',`Re-review cycle #${cycle.cycleNumber} · ${cycle.status}`));if(cycle.reviewSessionId&&cycle.reviewSessionId!==sessionId)section.append(action('Open re-review task',()=>openReviewTask(cycle.reviewSessionId)))}
     if(repair.canCancel)section.append(action('Cancel repair & re-review',run(async()=>{await call('cancel-repair');message('Stopping repair workflow…')})))
     if(repair.verificationScope)section.append(el('small','review-muted',`${repair.verificationScope.selected} / ${repair.verificationScope.total} affected issues · ${repair.verificationScope.skipped} unchanged chains`))
     if(repair.verifiers?.length){
@@ -738,22 +749,22 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       if (!content.isConnected||review.id!==id||activeTab!=='report'||selection!==reportSelection) return
       content.replaceChildren(el('h3','','Final Code Review report'))
       if (data.history?.length) {
-        const history=select('Consensus report history',[['','Latest report'],...data.history.map(entry=>[entry.id,new Date(entry.started).toLocaleString()+' · '+entry.status])],reportSelection)
+        const history=select('Consensus report history',[['',data.cycleReport?'This cycle’s report':'Latest report'],...data.history.map(entry=>[entry.id,new Date(entry.started).toLocaleString()+' · '+entry.status])],reportSelection)
         history.addEventListener('change',()=>{reportSelection=history.value;content.replaceChildren();void renderFinalReport(content)})
         content.append(history)
       }
       const report=data.report
       const controls=el('div','review-actions')
       if(data.candidateCount&&!reportSelection) {
-        const reconcile=action('Reconcile findings',run(async()=>{reconcile.disabled=true;try{await call('start-consensus');progressKey=undefined;void pollReview()}finally{reconcile.disabled=false}}))
-        reconcile.disabled=data.job?.status==='running'||report?.status==='running'||currentDetail?.job?.status==='running'
+        const reconcile=action('Reconcile findings',run(async()=>{reconcile.disabled=true;try{const created=await call('start-consensus');progressKey=undefined;void pollReview();if(created.reviewSessionId)openReviewTask(created.reviewSessionId)}finally{reconcile.disabled=false}}))
+        reconcile.disabled=data.automation?.activeCycle||data.job?.status==='running'||report?.status==='running'||currentDetail?.job?.status==='running'
         controls.append(reconcile)
         if(data.job?.canCancel)controls.append(action('Cancel reconciliation',run(async()=>{await call('cancel-consensus');message('Stopping peer review…')})))
       }
-      if(!reportSelection&&review.files.some(file=>file.diffAvailable)){const separate=action('Run separate review task',run(async()=>{separate.disabled=true;const created=await call('start-review-task');review.automation=created;progressKey=undefined;void pollReview();if(created.reviewSessionId)openReviewTask(created.reviewSessionId)}));separate.disabled=['starting','queued','running'].includes(data.automation?.status)||data.job?.status==='running'||data.repair?.status==='running'||currentDetail?.job?.status==='running';controls.append(separate)}
+      if(!reportSelection&&review.files.some(file=>file.diffAvailable)){const separate=action('Run separate review task',run(async()=>{separate.disabled=true;const created=await call('start-review-task');review.automation=created;progressKey=undefined;void pollReview();if(created.reviewSessionId)openReviewTask(created.reviewSessionId)}));separate.disabled=data.automation?.activeCycle||['starting','queued','running'].includes(data.automation?.status)||data.job?.status==='running'||data.repair?.status==='running'||currentDetail?.job?.status==='running';controls.append(separate)}
       if(!reportSelection&&data.repair?.eligibleCount){
         const fix=action('Fix confirmed & re-review',run(async()=>{fix.disabled=true;try{await call('start-repair');progressKey=undefined;void pollReview()}finally{fix.disabled=false}}))
-        fix.disabled=!data.repair.canStart||data.job?.status==='running'||currentDetail?.job?.status==='running'
+        fix.disabled=data.automation?.activeCycle||!data.repair.canStart||data.job?.status==='running'||currentDetail?.job?.status==='running'
         controls.append(fix)
       }
       if(controls.childElementCount)content.append(controls)
@@ -833,11 +844,12 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       reviewing.add(key); evaluate.disabled = true
       message('Collecting complete source and dependency chains, then running independent Harness reviews for ' + file.path + '…')
       try {
-        await call('start-reviewers', { path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value,autoFix:autoFix.checked,useCache:useCache.checked })
+        const created=await call('start-reviewers', { path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value,autoFix:autoFix.checked,useCache:useCache.checked })
         progressKey=undefined
+        if(created.reviewSessionId)openReviewTask(created.reviewSessionId)
       } finally { reviewing.delete(key); evaluate.disabled = false; void pollReview() }
     }))
-    evaluate.disabled = !file.diffAvailable || ['starting','queued','running'].includes(review.automation?.status) || review.repair?.status==='running' || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
+    evaluate.disabled = !file.diffAvailable || review.automation?.activeCycle || ['starting','queued','running'].includes(review.automation?.status) || review.repair?.status==='running' || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
     tools.append(role, askRequirements, evaluate,cacheLabel,autoLabel)
     if (file.job?.canCancel) tools.append(action('Cancel review',run(async()=>{ await call('cancel-reviewers',{path:file.path}); message('Stopping native reviewers…') })))
     content.append(tools)
@@ -1022,8 +1034,6 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const models = el('input'); models.type = 'checkbox'; models.checked = config.models
     const captureLabel = el('label','review-check'); captureLabel.append(capture, ' Capture task source snapshots')
     const modelsLabel = el('label','review-check'); modelsLabel.append(models, ' Automatically start Code Review after a task')
-    const separate=el('input');separate.type='checkbox';separate.checked=config.separateTask!==false
-    const separateLabel=el('label','review-check');separateLabel.append(separate,' Create a separate Code Review task')
     const smart=el('input');smart.type='checkbox';smart.checked=config.smartReview!==false
     const smartLabel=el('label','review-check');smartLabel.append(smart,' Select reviewers by risk')
     const cache=el('input');cache.type='checkbox';cache.checked=config.useCache!==false
@@ -1032,10 +1042,10 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const fixLabel=el('label','review-check');fixLabel.append(autoFix,' Automatically fix confirmed findings and re-review')
     const limit = field('Max changed files per automatic review',String(config.limit),'number'); limit.min='1'; limit.max='10'
     const settings = el('div','review-form')
-    settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,separateLabel,smartLabel,cacheLabel,fixLabel,limit,
+    settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,el('small','review-muted','Every Code Review cycle runs in a fresh native Harness task.'),smartLabel,cacheLabel,fixLabel,limit,
       el('small','review-muted','Capturing source adds work at the task boundaries. AI reviews use the selected Harness model and may consume tokens.'),
       action('Save settings',run(async()=>{
-        review.automatic = await post({action:'settings',capture:capture.checked,models:models.checked,limit:Number(limit.value),autoFix:autoFix.checked,separateTask:separate.checked,smartReview:smart.checked,useCache:cache.checked})
+        review.automatic = await post({action:'settings',capture:capture.checked,models:models.checked,limit:Number(limit.value),autoFix:autoFix.checked,smartReview:smart.checked,useCache:cache.checked})
         message('Automatic review settings saved.'); if (currentDetail) renderDetail(); else {detail.replaceChildren();renderHistory(detail)}
       })))
     content.append(settings)

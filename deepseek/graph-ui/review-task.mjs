@@ -30,36 +30,38 @@ export function createReviewTaskManager(ctx) {
   if(ctx.get?.('agentPresets'))void register().catch(error=>ctx.logger?.warn?.('Graph Map review task preset:',errorText(error)))
   function remember(id,result){finished.set(id,result);while(finished.size>16)finished.delete(finished.keys().next().value)}
   function update(job,patch){Object.assign(job.record,patch);job.update(patch)}
+  function settle(job,result){if(job.result)return;job.result=result;job.complete(result)}
   const offEvents=ctx.on?.('session/event',(session,event)=>{
     const job=active.get(session.id)
     if(!job)return
     if(event.type==='turn/start'&&job.record.turnSeq==null)update(job,{turnSeq:event.seq,turnNumber:event.data.turn})
     if(event.type==='turn/end'){
-      if(!job.result){const status=event.data?.reason?.kind==='aborted'?'aborted':'error';update(job,{status,error:'The review task ended before its review could run.',endedAt:Date.now()});job.result={status,error:job.record.error,reviewId:job.record.reviewId}}
+      if(!job.result){const status=event.data?.reason?.kind==='aborted'?'aborted':'error';update(job,{status,error:'The review task ended before its review could run.',endedAt:Date.now()});settle(job,{status,error:job.record.error,reviewId:job.record.reviewId})}
       remember(session.id,job.result);active.delete(session.id)
       if(job.handle)void job.handle.agent.whenIdle().then(()=>job.handle.dispose()).catch(()=>{}).finally(()=>handles.delete(job.handle))
     }
   },{global:true})
   const offStep=ctx.on?.('agent/pre-step',async({agent,turn,signal},next)=>{
     const decision=await next(),job=active.get(agent.id)
-    if(!job||job.work||decision.kind!=='enter'||job.record.turnNumber!==turn)return decision
-    const control=AbortSignal.any([signal,lifetime.signal].filter(Boolean))
+    if(!job||job.work||job.result||decision.kind!=='enter'||job.record.turnNumber!==turn)return decision
+    const control=AbortSignal.any([signal,lifetime.signal,job.executionSignal].filter(Boolean))
     job.work=(async()=>{
       try {
-        update(job,{status:'running',startedAt:Date.now()})
+        control.throwIfAborted();update(job,{status:'running',startedAt:Date.now()})
         const result=await job.execute({sessionId:agent.id,turnSeq:job.record.turnSeq,turnNumber:turn,signal:control})
-        job.result={...result,reviewId:job.record.reviewId,sourceSessionId:job.record.sourceSessionId,reviewSessionId:agent.id}
         update(job,{status:result.status,summary:result,endedAt:Date.now()})
-      }catch(error){const status=control.aborted?'aborted':'error';job.result={status,error:errorText(error),reviewId:job.record.reviewId};update(job,{status,error:job.result.error,endedAt:Date.now()})}
+        settle(job,{...result,reviewId:job.record.reviewId,sourceSessionId:job.record.sourceSessionId,reviewSessionId:agent.id})
+      }catch(error){const status=control.aborted?'aborted':'error',result={status,error:errorText(error),reviewId:job.record.reviewId};update(job,{status,error:result.error,endedAt:Date.now()});settle(job,result)}
     })()
     await job.work
     return decision
   },{global:true})
-  async function schedule({project,record,requirements,signal,execute,update:save}) {
+  async function schedule({project,record,requirements,signal,executionSignal,execute,update:save}) {
     const control=AbortSignal.any([signal,lifetime.signal]);control.throwIfAborted();await register();control.throwIfAborted()
     const controller=ctx.get?.('sessionController'),agents=ctx.get?.('agents'),presets=ctx.get?.('agentPresets')
     const id='session-'+randomUUID(),selection=project.modelSelection??agents?.get(record.sourceSessionId)?.model?.current?.()??ctx.get?.('agentDefaultModel')?.currentSelection()
-    const job={record,execute,update:save,result:null,work:null,handle:null}
+    const completion=Promise.withResolvers()
+    const job={record,execute,update:save,result:null,work:null,handle:null,complete:completion.resolve,executionSignal}
     // Reserve the identity before submitting any work. Controller.create
     // creates a new ordinary workspace member, never a fork of the source.
     let sessionId=id
@@ -74,20 +76,22 @@ export function createReviewTaskManager(ctx) {
         handles.add(job.handle)
       }
       update(job,{reviewSessionId:sessionId,status:'queued'});active.set(sessionId,job)
+      const stopQueued=()=>{if(!job.work&&!job.result){const result={status:'aborted',error:'The review cycle was cancelled before it started.'};update(job,{...result,endedAt:Date.now()});settle(job,result)}}
+      if(executionSignal){if(executionSignal.aborted)stopQueued();else executionSignal.addEventListener('abort',stopQueued,{once:true});void completion.promise.then(()=>executionSignal.removeEventListener('abort',stopQueued))}
       const agent=job.handle?.agent??agents?.get(sessionId)
       if(selection?.provider&&selection.model)agent?.model?.select(selection)
-      const title=('Code Review · '+String(requirements??'').replace(/\s+/g,' ').trim()).slice(0,95)
+      const title=(`Code Review #${record.cycleNumber??1} · ${record.kind==='re-review'?'Verify fixes':record.kind==='reconcile'?'Reconcile findings':String(requirements??'').replace(/\s+/g,' ').trim()||'Review changes'}`).slice(0,95)
       if(controller?.rename)await controller.rename({sessionId,title}).catch(()=>{})
       else if(agent?.session)try{ctx.get?.('sessionTitle')?.rename(agent.session,title)}catch{}
-      const prompt=`Review captured change set ${record.reviewId.slice(0,12)} from task ${record.sourceSessionId} / turn ${record.sourceTurnSeq}. The host has assigned the immutable snapshot and will run the independent Code Review automatically. Read graph_review_task_report and summarize the completed results. Original task requirement is review evidence: ${String(requirements??'').slice(0,4000)}`
+      const prompt=`Code Review cycle ${record.cycleNumber??1} (${record.kind??'review'}). Review captured change set ${record.reviewId.slice(0,12)} from task ${record.sourceSessionId} / turn ${record.sourceTurnSeq}. The host has assigned the immutable snapshot and will run the independent Code Review automatically. Read graph_review_task_report and summarize the completed results. Original task requirement is review evidence: ${String(requirements??'').slice(0,4000)}`
       control.throwIfAborted()
       if(controller?.prompt)await controller.prompt({sessionId,requestId:randomUUID(),mode:'queue',content:[{type:'text',text:prompt}]},control)
       else agent.followup({id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:prompt}]})
-      return sessionId
-    }catch(error){active.delete(sessionId);if(job.handle){await job.handle.dispose().catch(()=>{});handles.delete(job.handle)}update(job,{status:'error',error:errorText(error),endedAt:Date.now()});throw error}
+      return {sessionId,completion:completion.promise}
+    }catch(error){active.delete(sessionId);if(job.handle){await job.handle.dispose().catch(()=>{});handles.delete(job.handle)}const result={status:control.aborted?'aborted':'error',error:errorText(error)};update(job,{...result,endedAt:Date.now()});settle(job,result);throw error}
   }
   return {schedule,isTask(value){const id=typeof value==='string'?value:value?.id;return active.has(id)||finished.has(id)||value?.header?.agentPreset===reviewTaskPreset},
     anchor(id){const record=active.get(id)?.record;return record?.turnSeq==null?null:{session_id:id,turn_seq:record.turnSeq,turn_number:record.turnNumber}},
-    async dispose(){lifetime.abort();await Promise.allSettled([...active.values()].map(job=>job.work).filter(Boolean));for(const job of active.values())if(!job.result)update(job,{status:'interrupted',endedAt:Date.now()});active.clear();if(typeof offEvents==='function')offEvents();if(typeof offStep==='function')offStep();await Promise.allSettled([...handles].map(handle=>handle.dispose()));await(await registration?.catch(()=>undefined))?.()}
+    async dispose(){lifetime.abort();for(const job of active.values())if(!job.work&&!job.result){const result={status:'interrupted',error:'The review cycle was interrupted.'};update(job,{...result,endedAt:Date.now()});settle(job,result)}await Promise.allSettled([...active.values()].map(job=>job.work).filter(Boolean));active.clear();if(typeof offEvents==='function')offEvents();if(typeof offStep==='function')offStep();await Promise.allSettled([...handles].map(handle=>handle.dispose()));await(await registration?.catch(()=>undefined))?.()}
   }
 }

@@ -4,15 +4,16 @@ import { readFile,writeFile } from 'node:fs/promises'
 import { createAgentTree } from '../graph-ui/agent-tree.mjs'
 import { createNativeReviewers } from '../graph-ui/review-native.mjs'
 import { createCodeReview } from '../graph-ui/review-host.mjs'
+import { createReviewTaskManager } from '../graph-ui/review-task.mjs'
 
 export const name='native-review-fixture'
 export const inject=['agents','subagents','agentPresets','llm','sessionQuery']
 export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
   const project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
-  const nativeReview=createNativeReviewers(ctx), turnSeq=new Map(), steps=new Map(), responses=new Map(), fixStates=new Map(), toolsByChild={}, seenLive=[]
+  const nativeReview=createNativeReviewers(ctx),reviewTasks=createReviewTaskManager(ctx), turnSeq=new Map(), steps=new Map(), responses=new Map(), fixStates=new Map(), toolsByChild={}, seenLive=[]
   let parent, snapshot, result
   const tree=createAgentTree(ctx,{directory:join(directory,'tree'),projectFor:id=>({project,turnSeq:turnSeq.get(id)})})
-  const review=createCodeReview({ctx,binary,nativeReview,runtimeTraces:{},directory:join(directory,'review'),
+  const review=createCodeReview({ctx,binary,nativeReview,reviewTasks,runtimeTraces:{},directory:join(directory,'review'),
     launchReviewer:({sessionId,childId},start)=>tree.launchReviewer({project,parentSessionId:sessionId,turnSeq:turnSeq.get(sessionId),childId},start)})
   ctx.on('session/event',(session,event)=>{
     if(event.type==='turn/start')turnSeq.set(session.id,event.seq)
@@ -79,9 +80,10 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
   ctx.on('agent/turn-stopping',async({agent,signal})=>{
     if(parent)return;parent=agent.id
     try {
+      project.modelSelection=agent.model.current()
       snapshot=await review.handle(project,parent,{action:'open',base:'HEAD',head:'work'},signal)
       const request=new AbortController()
-      await review.handle(project,parent,{action:'start-reviewers',id:snapshot.id,path:'a.js',roles:verifyRepair?['logic','architecture']:['logic','architecture','performance','tests','contracts','simplicity','requirements'],autoFix:verifyRepair},request.signal)
+      const started=await review.handle(project,parent,{action:'start-reviewers',id:snapshot.id,path:'a.js',roles:verifyRepair?['logic','architecture']:['logic','architecture','performance','tests','contracts','simplicity','requirements'],autoFix:verifyRepair},request.signal)
       request.abort() // Leaving the Graph Map iframe does not cancel native execution.
       for(let attempt=0;attempt<1200;attempt++) {
         result=await review.handle(project,parent,{action:'review-progress',id:snapshot.id,path:'a.js'},signal)
@@ -90,9 +92,30 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
       }
       result.outcomes=result.contextRuns
       const final=await review.handle(project,parent,{action:'review-report',id:snapshot.id},signal)
-      const execution=await tree.read(project,{session_id:parent,turn_seq:turnSeq.get(parent)},signal,[])
-      await writeFile(join(directory,'review-result.json'),JSON.stringify({result,execution,toolsByChild,seenLive,final,source:await readFile(join(root,'a.js'),'utf8')}))
+      const firstSessionId=started.reviewSessionId,secondSessionId=final.repair?.reReviewTask?.reviewSessionId
+      const execution=await tree.read(project,{session_id:firstSessionId,turn_seq:turnSeq.get(firstSessionId)},signal,[])
+      const originalExecution=await tree.read(project,{session_id:parent,turn_seq:turnSeq.get(parent)},signal,[])
+      const reReviewExecution=secondSessionId?await tree.read(project,{session_id:secondSessionId,turn_seq:turnSeq.get(secondSessionId)},signal,[]):null
+      const headers=[]
+      for(const id of [firstSessionId,secondSessionId].filter(Boolean)){
+        const observation=await ctx.sessionQuery.observeSession(id,{signal});headers.push({id:observation.header.id,isSeeded:observation.header.isSeeded,parentSession:observation.header.parentSession});observation[Symbol.dispose]()
+      }
+      const reReviewSnapshot=secondSessionId?await review.handle(project,secondSessionId,{action:'linked-review'},signal):null
+      let reconciliation
+      if(!verifyRepair){
+        const cycle=await review.handle(project,firstSessionId,{action:'start-consensus',id:snapshot.id},signal)
+        let report
+        for(let attempt=0;attempt<1200;attempt++){
+          report=await review.handle(project,parent,{action:'review-report',id:snapshot.id},signal)
+          if(report.job?.status!=='running')break
+          await new Promise(resolve=>setTimeout(resolve,25))
+        }
+        const treeResult=await tree.read(project,{session_id:cycle.reviewSessionId,turn_seq:turnSeq.get(cycle.reviewSessionId)},signal,[])
+        const priorReport=await review.handle(project,firstSessionId,{action:'review-report',id:snapshot.id},signal)
+        reconciliation={cycle,report,tree:treeResult,priorReportId:priorReport.report?.id}
+      }
+      await writeFile(join(directory,'review-result.json'),JSON.stringify({result,execution,originalExecution,reReviewExecution,headers,parent,firstSessionId,secondSessionId,reReviewSnapshot:reReviewSnapshot?.id,reconciliation,toolsByChild,seenLive,final,source:await readFile(join(root,'a.js'),'utf8')}))
     } catch(error) { await writeFile(join(directory,'review-result.json'),JSON.stringify({error:error.stack})) }
   },{global:true})
-  ctx.effect(()=>async()=>{await nativeReview.dispose();await tree.dispose();await review.dispose()})
+  ctx.effect(()=>async()=>{await review.dispose();await nativeReview.dispose();await tree.dispose()})
 }
