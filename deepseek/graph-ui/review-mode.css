@@ -46,6 +46,14 @@
 .review-middle { display:grid; grid-template-rows:auto auto minmax(0,1fr); min-width:0; min-height:0; }
 .review-tools input[type=range] { width:72px; }
 .review-impact-label { padding:6px 9px; color:var(--ink-2); border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+.graph-review-mode[data-empty=true] :is(.review-metric,.review-sidebar,.review-tools,.review-viewport) { display:none; }
+.graph-review-mode[data-empty=true] .review-layout { grid-template-columns:minmax(0,1fr) minmax(235px,26%); }
+.graph-review-mode[data-empty=true] .review-middle { display:grid; grid-template-rows:1fr; overflow:auto; }
+.graph-review-mode[data-empty=true] .review-impact-label {
+  display:grid; place-items:center; align-content:center; gap:10px; text-align:center;
+  padding:18px; border:0; color:var(--ink); font-size:15px; font-weight:600; background:var(--soft);
+}
+.review-impact-label .review-muted { font-weight:400; font-size:12px; }
 .review-viewport { min-width:0; min-height:0; overflow:auto; background-color:var(--soft); background-image:radial-gradient(var(--line) .7px, transparent .7px); background-size:16px 16px; }
 .review-scene { position:relative; isolation:isolate; min-width:100%; min-height:100%; width:max-content; }
 .review-columns { display:flex; align-items:flex-start; gap:76px; padding:16px 22px 40px; width:max-content; min-width:100%; min-height:100%; pointer-events:none; }
@@ -90,10 +98,19 @@
 .review-link { appearance:none; border:none; background:none; color:var(--purple); text-align:left; padding:3px; font:inherit; cursor:pointer; overflow-wrap:anywhere; }
 .review-link:hover { text-decoration:underline; }.review-route { display:grid; gap:4px; border-left:2px solid var(--review-blue); padding-left:6px; }
 @media(max-width:900px){.review-layout{grid-template-columns:145px minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(120px,35%)} .review-detail{grid-column:1/-1;border-left:none;border-top:1px solid var(--line)} .review-metric{flex-basis:60px}}
+@media(max-width:900px) {
+  .graph-review-mode { overflow:auto; grid-template-rows:auto auto auto minmax(350px,1fr); }
+  .graph-review-mode[data-empty=true] .review-layout { grid-template-columns:minmax(0,1fr); }
+  .review-middle { overflow:auto; grid-template-rows:auto auto minmax(150px,1fr); }
+  .review-tools,.review-metrics { flex-wrap:nowrap; overflow-x:auto; }
+  .graph-review-mode .review-tools > :is(select,input,button,label),.review-metrics > * { flex-shrink:0; }
+}
 @media(max-width:520px){.review-layout{grid-template-columns:100px minmax(0,1fr)} .review-head h3{flex-basis:100%}.review-metric small{font-size:10px}.review-column:has(.review-node[data-selected=true]){width:360px}}
 
-.review-standalone-dialog { width:min(96vw,1600px); height:90vh; max-width:96vw; max-height:90vh; }
-.review-standalone-dialog .graph-workbench-body { position:relative; flex:1; min-height:0; height:calc(90vh - 60px); }
+#graph-map:has(.graph-map-body[data-review-mode="true"]) .graph-start-review { display:none; }
+.graph-workbench-dialog.review-standalone-dialog { width:min(96vw,1600px); height:90vh; max-width:96vw; max-height:90vh; padding:0; }
+.review-standalone-dialog > .graph-workbench-head { display:none; }
+.review-standalone-dialog .graph-workbench-body { position:relative; height:100%; min-height:0; }
 .review-node[data-risk=cycle] { box-shadow:0 0 0 2px var(--review-amber),0 2px 6px var(--shadow); }
 
 /* Native map styles assign full width to selects. Review controls are compact

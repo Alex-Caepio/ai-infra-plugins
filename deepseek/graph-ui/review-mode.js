@@ -27,6 +27,25 @@ function download(data, filename='graph-map-review.json') {
 function ratio(value) { return !value || !value.total ? 'Unknown' : (100 * value.covered / value.total).toFixed(1) + '%' }
 function exact(value) { return value == null || !Number.isFinite(value) ? '—' : Number(value).toFixed(1) }
 
+const cycleBusy = review => review.automation?.activeCycle ||
+  ['starting','queued','running'].includes(review.automation?.status) ||
+  review.consensusJob?.status === 'running' || review.consensus?.status === 'running'
+const pendingRepair = review => ['running','awaiting-approval','awaiting-review'].includes(review.repair?.status)
+
+export function reviewLaunch(review) {
+  if (!review?.files.length) return { hint: 'No changes to review. Choose another comparison.' }
+  if (cycleBusy(review)) return { hint: 'A review is already running for this comparison.' }
+  if (pendingRepair(review)) return { hint: 'Finish the pending fixes or re-review them from the final report.' }
+  const available = review.metrics ? review.metrics.files - review.metrics.unknownDiffs : review.files.filter(file => file.diffAvailable).length
+  if (!available) return { hint: 'No source diffs are available. Choose a Git comparison or a task with captured source.' }
+  const count = Math.min(available, review.automatic?.limit ?? 3)
+  const scope = review.files.length === 1 ? '1 changed file' : `${count} of ${review.files.length} changed files ranked by risk`
+  return {
+    request: { action: 'start-review-task', id: review.id },
+    hint: `AI review will check ${scope} in a new Harness task.`,
+  }
+}
+
 // A read-only chat can discuss a captured excerpt. Only the native review
 // and Fixer workflows can prepare editable proposals for user approval.
 export function reviewAssistance({review,file,finding,readOnlyChat,currentCycle}) {
@@ -180,6 +199,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   const step = field('Replay step (optional)', '', 'number'); step.min = '1'
   const pull = field('Pull request number', '', 'number'); pull.min = '1'
   const compare = action('Compare', () => load())
+  const start = action('Start AI review', startReview, 'button compact primary')
+  start.disabled = true
   const closeButton = action('Close review', close)
   const autoButton = action('Task capture settings', () => {
     if (!review) return
@@ -187,7 +208,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if (currentDetail) renderDetail()
     else { detail.replaceChildren(); renderHistory(detail) }
   })
-  head.append(title, source, base, target, taskSelect, step, pull, compare, autoButton, closeButton)
+  head.append(title, source, base, target, taskSelect, step, pull, compare, start, autoButton, closeButton)
   const status = el('div', 'review-status'); status.setAttribute('role', 'status')
   const totals = el('div', 'review-metrics')
   const layout = el('div', 'review-layout')
@@ -228,6 +249,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   let controller, operation, diagramController, review, selected, currentDetail, impact, offset = 0, selectedLine, selectedMethod
   let tasks = [], focusFile, graphFrame, fitPending = false, cards = new Map(), expanded = new Map(), activeTab = 'findings'
   let reportSelection=''
+  let ready = false, loading = false, launching = false
   let fixSelection, approvals, comparison, repairRequest = false, reportRequest = 0
   let observed, generation = 0, itemLimit = 200, reviewPoll, progressKey, graphFindings = [], lineFindings = null, findingPaths = new Map(), reviewing = new Set()
   const inert = new Map()
@@ -240,6 +262,40 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   const currentCycle = () => review.automation?.reviewSessionId!==sessionId||!review.automation?.summary?.reportId||review.automation.summary.reportId===review.consensus?.id
   function reportError(error) { if (isActive() && error?.name !== 'AbortError') message(error.message, true) }
   function run(fn) { return (...args) => Promise.resolve().then(() => fn(...args)).catch(reportError) }
+  function refreshLaunch() {
+    const launch = ready ? reviewLaunch(review) : { hint: 'Compare the selected revisions first.' }
+    start.disabled = !launch.request || launching || reviewing.size > 0
+    start.textContent = launching ? 'Starting review…' : 'Start AI review'
+    start.title = launch.hint
+    compare.disabled = loading || launching
+    return launch
+  }
+  async function startReview() {
+    if (!isActive() || launching || !ready || reviewing.size) return
+    const { request, hint } = refreshLaunch()
+    if (!request) { message(hint); return }
+    const version = generation, signal = controller.signal
+    launching = true
+    refreshLaunch()
+    message('Starting a separate Harness review task…')
+    try {
+      const created = await post(request)
+      if (signal.aborted || version !== generation || review.id !== request.id) return
+      if (!created.reviewSessionId || ['error','aborted','interrupted'].includes(created.status)) {
+        throw new Error(created.error || 'Could not start the review task.')
+      }
+      review.automation = created
+      progressKey = undefined
+      renderSummary()
+      message('Opening Code Review task…')
+      openReviewTask(created.reviewSessionId)
+    } catch (error) {
+      if (!signal.aborted && version === generation) reportError(error)
+    } finally {
+      launching = false
+      refreshLaunch()
+    }
+  }
   function switchSource() {
     const git = source.value === 'git'
     base.hidden = target.hidden = !git
@@ -256,6 +312,15 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     else if (tasks.length) taskSelect.value = '0'
   }
   source.addEventListener('change', switchSource)
+  for (const control of [source, base, target, taskSelect, step, pull]) {
+    control.addEventListener(control.tagName === 'SELECT' ? 'change' : 'input', () => {
+      ready = false
+      operation?.abort()
+      loading = false
+      refreshLaunch()
+      message('Press Compare to load the new selection before starting a review.')
+    })
+  }
   function open(filter = {}) {
     if (!pane.hidden) return
     controller = new AbortController()
@@ -263,13 +328,19 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     pane.hidden = false
     container.dataset.reviewMode = 'true'
     message('Choose a base and comparison. Working tree is captured as it is when Compare is pressed.')
-    if (filter.path) focusFile = filter.path
+    focusFile = filter.path
+    if (filter.start) {
+      source.value = 'git'
+      base.value = 'HEAD'
+      target.value = 'work'
+    }
     switchSource()
-    void load(true)
+    void load({ preferLinked: !filter.start, launch: filter.start })
     reviewPoll = setInterval(() => void pollReview(), 700)
   }
   function close() {
     if (pane.hidden) return
+    ready = false
     resetApprovals()
     clearInterval(reviewPoll); progressKey=undefined; graphFindings=[];lineFindings=null; reviewing.clear();fixSelection=undefined
     controller?.abort(); operation?.abort(); diagramController?.abort()
@@ -281,15 +352,19 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     container.dispatchEvent(new CustomEvent('review-mode-closed'))
   }
 
-  async function load(preferLinked=false) {
+  async function load({ preferLinked = false, launch = false, savedId } = {}) {
+    if (launching) return
     operation?.abort(); diagramController?.abort()
     operation = new AbortController()
     const signal = AbortSignal.any([controller.signal, operation.signal])
     const version = ++generation
-    compare.disabled = true
+    ready = false
+    loading = true
+    refreshLaunch()
     message('Capturing selected revisions and building static dependency snapshots…')
     try {
-      const linked=preferLinked?await post({action:'linked-review'},signal):null
+      const linked = savedId ? await post({ action:'restore', id:savedId },signal)
+        : preferLinked ? await post({ action:'linked-review' },signal) : null
       let fields = { base: base.value.trim(), head: target.value.trim() || 'work' }
       if (!linked && source.value === 'task') {
         if (!tasks[Number(taskSelect.value)] || taskSelect.value === '') throw new Error('Choose a completed task.')
@@ -299,24 +374,60 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       } else if (source.value === 'pr') fields = { pull: Number(pull.value) }
       const result = linked??await post({ action: 'open', ...fields }, signal)
       if (signal.aborted || version !== generation) return
-      review = result; reportSelection=''; graphFindings=[];lineFindings=null; progressKey=undefined; expanded.clear(); selectedLine = undefined; selectedMethod=undefined; offset = 0; fitPending=true
+      review = result; currentDetail=undefined; reportSelection=''; graphFindings=[];lineFindings=null; progressKey=undefined; expanded.clear(); selectedLine = undefined; selectedMethod=undefined; offset = 0; fitPending=true
       fixSelection=undefined;resetApprovals()
-      if(linked)activeTab='report'
+      if (linked) {
+        if (!savedId) activeTab='report'
+        if (linked.pr) {
+          source.value = 'pr'
+          pull.value = String(linked.pr.number)
+          switchSource()
+        } else if (!linked.task && !linked.repairSource) {
+          source.value = 'git'
+          base.value = linked.base
+          target.value = linked.head
+          switchSource()
+        }
+      }
       selected = review.files.some(file => file.path === (focusFile ?? selected)) ? focusFile ?? selected : review.files[0]?.path
       focusFile = undefined
       setStatus()
       renderSummary(); renderList()
       if (selected) await selectFile(selected, true)
-      else { currentDetail=undefined; impact=undefined; columns.replaceChildren(); linksLayer.replaceChildren(); detail.replaceChildren(); impactLabel.textContent = 'No changed files in this comparison.'; renderHistory(detail) }
-    } catch (error) { if (!signal.aborted) reportError(error) }
-    finally { if (version === generation) compare.disabled = false }
+      else {
+        impact=undefined; columns.replaceChildren(); linksLayer.replaceChildren(); detail.replaceChildren()
+        impactLabel.textContent = 'No changed files in this comparison.'
+        if (!linked && fields.base === 'HEAD' && fields.head === 'work') {
+          impactLabel.textContent = 'Your working tree matches HEAD.'
+          impactLabel.append(el('span', 'review-muted', 'Review the latest commit against its first parent, or choose another comparison above.'), action('Review last commit', () => {
+            source.value = 'git'; switchSource()
+            base.value = 'HEAD^'; target.value = 'HEAD'
+            return load({ launch: true })
+          }, 'button compact primary'))
+        }
+        renderHistory(detail)
+      }
+      if (signal.aborted || version !== generation) return
+      ready = true
+      if (launch) await startReview()
+    } catch (error) {
+      if (!signal.aborted && launch && base.value === 'HEAD^' && /rev-parse/.test(error.message)) {
+        message('The parent of HEAD is unavailable. Choose a different base revision.', true)
+      } else if (!signal.aborted) reportError(error)
+    }
+    finally {
+      if (version === generation) {
+        loading = false
+        refreshLaunch()
+      }
+    }
   }
   function setStatus() {
     const revision = review.repairSource ? 'Applied repair · Before → After' :
       review.task ? 'Task #' + review.task.turn_number + (review.step ? ' · Replay step ' + review.step : '') :
       review.base.slice(0, 12) + ' → ' + (review.head === 'work' ? 'Working tree (captured)' : review.head.slice(0, 12))
     message(revision + ' · ' + (review.complete ? 'Static graph snapshot' : 'Partial graph / omitted source') + (review.omitted ? ' · ' + review.omitted + ' files unavailable' : '') +
-      (review.pr ? ' · PR #' + review.pr.number : ''))
+      (review.pr ? ' · PR #' + review.pr.number : '') + ' · ' + reviewLaunch(review).hint)
   }
   function visibleFiles() {
     const q = search.value.toLowerCase()
@@ -324,6 +435,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       (filter.value === 'all' || filter.value === 'pending' && file.decision !== 'reviewed' || filter.value === 'findings' && file.findings || filter.value === 'reviewed' && file.decision === 'reviewed'))
   }
   function renderSummary() {
+    pane.dataset.empty = String(!review.files.length)
+    refreshLaunch()
     const m = review.metrics
     if (approvals && approvals.key !== approvalKey(review.repair)) {
       resetApprovals()
@@ -802,8 +915,12 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
   }
   async function openReviewSnapshot(id,ref) {
     diagramController?.abort();operation?.abort();generation++
+    ready = loading = false
+    refreshLaunch()
+    const version = generation
     const result=await post({action:'restore',id})
-    if(!isActive())return
+    if(!isActive() || version !== generation)return
+    ready = true
     resetApprovals()
     review=result;reportSelection='';fixSelection=undefined;graphFindings=[];lineFindings=null;progressKey=undefined;expanded.clear();selectedLine=undefined;selectedMethod=undefined;offset=0;fitPending=true
     selected=ref?.path??review.files[0]?.path;activeTab='findings';setStatus();renderSummary();renderList()
@@ -1549,11 +1666,15 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
         controls.append(reconcile)
         if(data.job?.canCancel)controls.append(action('Cancel reconciliation',run(async()=>{await call('cancel-consensus');message('Stopping peer review…')})))
       }
-      if(current&&review.files.some(file=>file.diffAvailable)){const separate=action('Run separate review task',run(async()=>{separate.disabled=true;const created=await call('start-review-task');review.automation=created;progressKey=undefined;void pollReview();if(created.reviewSessionId)openReviewTask(created.reviewSessionId)}));separate.disabled=locked;controls.append(separate)}
+      if (current && review.files.some(file => file.diffAvailable)) {
+        const separate = action('Run separate review task', startReview)
+        separate.disabled = locked || !ready || launching
+        controls.append(separate)
+      }
       if(controls.childElementCount)content.append(controls)
       if(review.repairValidation)renderValidation(content,review.repairValidation)
       if(!reportSelection&&data.automation)renderAutomation(content,data.automation)
-      if (!report) content.append(el('p','review-muted','Run AI review on a changed file to generate the report.'))
+      if (!report) content.append(el('p','review-muted',busy ? 'Waiting for the review report…' : 'Start an AI review to generate the report.'))
       else {
         const coverage=report.coverage
         const header=el('div','review-report-header')
@@ -1619,19 +1740,20 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     } catch (error) { if(content.isConnected&&requestId===reportRequest)content.replaceChildren(el('p','review-muted',error.message)) }
   }
   function reviewBusy(file) {
-    return review.automation?.activeCycle || ['starting','queued','running'].includes(review.automation?.status) || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
+    return launching || cycleBusy(review) || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
   }
-  const repairPending = () => ['running','awaiting-approval','awaiting-review'].includes(review.repair?.status)
-  const reviewDisabled = file => !selectedFile() || !file.diffAvailable || reviewBusy(file) || repairPending()
+  const reviewDisabled = file => !selectedFile() || !file.diffAvailable || reviewBusy(file) || pendingRepair(review)
   async function runReview(button, fields) {
+    if (launching) return
     const key=review.id+':'+fields.path
     reviewing.add(key); button.disabled = true
+    refreshLaunch()
     message('Collecting complete source and dependency chains, then running independent Harness reviews for ' + fields.path + '…')
     try {
       const created=await call('start-reviewers',fields)
       progressKey=undefined
       if(created.reviewSessionId)openReviewTask(created.reviewSessionId)
-    } finally { reviewing.delete(key); if (button.isConnected) button.disabled = reviewDisabled(currentDetail); void pollReview() }
+    } finally { reviewing.delete(key); refreshLaunch(); if (button.isConnected && currentDetail) button.disabled = reviewDisabled(currentDetail); void pollReview() }
   }
   function assistanceButton(file, finding) {
     const plan = reviewAssistance({review,file,finding,readOnlyChat,currentCycle:currentCycle()})
@@ -1656,10 +1778,10 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const useCache=el('input');useCache.type='checkbox';useCache.checked=review.automatic?.useCache!==false;useCache.setAttribute('aria-label','Reuse cached analysis')
     const cacheLabel=el('label','review-check');cacheLabel.append(useCache,' Reuse cached analysis')
     const askRequirements = field('Task requirements (optional)', review.task?.prompt ?? '')
-    const evaluate = action('Run AI review', () => runReview(evaluate, {
+    const evaluate = action('Review this file', () => runReview(evaluate, {
       path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value,useCache:useCache.checked
     }))
-    const busy = reviewBusy(file), repairLocked = repairPending()
+    const busy = reviewBusy(file), repairLocked = pendingRepair(review)
     evaluate.disabled = !file.diffAvailable || busy || repairLocked
     tools.append(role, askRequirements, evaluate,cacheLabel)
     if (file.job?.canCancel) tools.append(action('Cancel review',run(async()=>{ await call('cancel-reviewers',{path:file.path}); message('Stopping native reviewers…') })))
@@ -1854,13 +1976,15 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const smartLabel=el('label','review-check');smartLabel.append(smart,' Select reviewers by risk')
     const cache=el('input');cache.type='checkbox';cache.checked=config.useCache!==false
     const cacheLabel=el('label','review-check');cacheLabel.append(cache,' Reuse cached dependency and reviewer analysis')
-    const limit = field('Max changed files per automatic review',String(config.limit),'number'); limit.min='1'; limit.max='10'
+    const limit = field('Max changed files per review task',String(config.limit),'number'); limit.min='1'; limit.max='10'
+    const limitLabel = el('label','review-check','Files per review task')
+    limitLabel.append(limit)
     const settings = el('div','review-form')
-    settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,el('small','review-muted','Every Code Review cycle runs in a fresh native Harness task.'),el('small','review-muted','Choose which findings to fix in the final report. Each repair and re-review starts on your request.'),smartLabel,cacheLabel,limit,
+    settings.append(el('strong','','Task review settings'),captureLabel,modelsLabel,el('small','review-muted','Every Code Review cycle runs in a fresh native Harness task.'),el('small','review-muted','Choose which findings to fix in the final report. Each repair and re-review starts on your request.'),smartLabel,cacheLabel,limitLabel,
       el('small','review-muted','Capturing source adds work at the task boundaries. AI reviews use the selected Harness model and may consume tokens.'),
       action('Save settings',run(async()=>{
         review.automatic = await post({action:'settings',capture:capture.checked,models:models.checked,limit:Number(limit.value),smartReview:smart.checked,useCache:cache.checked})
-        message('Automatic review settings saved.'); if (currentDetail) renderDetail(); else {detail.replaceChildren();renderHistory(detail)}
+        message('Review settings saved. ' + refreshLaunch().hint); if (currentDetail) renderDetail(); else {detail.replaceChildren();renderHistory(detail)}
       })))
     content.append(settings)
     const verdict = review.verdict?.status ?? 'unrated'
@@ -1886,13 +2010,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     for (const entry of review.history ?? []) {
       content.append(el('p', 'review-muted', new Date(entry.created).toLocaleString() + ' · ' + String(entry.base).slice(0, 12) + ' → ' +
         String(entry.head).slice(0, 12) + ' · ' + entry.files + ' files'))
-      if (entry.saved) content.append(action('Restore saved snapshot', run(async () => {
-        review = await post({action:'restore',id:entry.id});resetApprovals();reportSelection='';fixSelection=undefined;graphFindings=[];lineFindings=null;progressKey=undefined
-        expanded.clear(); selectedLine = undefined; selectedMethod=undefined; offset = 0; fitPending=true; selected=review.files[0]?.path
-        setStatus(); renderSummary(); renderList()
-        if (selected) await selectFile(selected,true)
-        else {currentDetail=undefined;detail.replaceChildren();renderHistory(detail)}
-      }), 'review-link'))
+      if (entry.saved) content.append(action('Restore saved snapshot', () => load({ savedId: entry.id }), 'review-link'))
       else if (entry.base !== 'task' && !entry.base.startsWith('task-before:') && entry.head !== 'work') content.append(action('Open comparison', () => { source.value = 'git'; switchSource(); base.value = entry.base; target.value = entry.head; void load() }, 'review-link'))
     }
   }
