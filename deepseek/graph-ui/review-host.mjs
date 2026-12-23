@@ -236,7 +236,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     signal.throwIfAborted()
     return {path,base:review.base,head:review.head,diff:rows,symbols:file.symbols,dependencyContext,dependencyCache:{key,hit},
-      requirements:string(requirements,4000),repairValidation:review.validation??null,previousFindings:previousFindings(db,review,file),cycles:review.cycles,
+      requirements:typeof requirements==='string'?requirements.trim():'',repairValidation:review.validation??null,previousFindings:previousFindings(db,review,file),cycles:review.cycles,
       coverage:review.coverage?.get(path)?coverageSummary(review.coverage.get(path),rows.filter(row=>row.kind==='added').map(row=>row.newLine)).changed:null}
   }
   function settings(db) {
@@ -358,7 +358,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     return fragments
   }
-  async function handle(project, sessionId, input, signal, {deferConsensus=false,evidenceCache=new Map(),internalRepair=false}={}) {
+  async function handle(project, sessionId, input, signal, {deferConsensus=false,evidenceCache=new Map(),internalRepair=false,missingRequirements=false}={}) {
     if (disposed || !input || typeof input !== 'object') throw new Error('Review unavailable.')
     const db = await database(project.id)
     if (input.action === 'settings') {
@@ -637,14 +637,14 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
         previous.controller.abort();return {status:'cancelling'}
       }
       if (!contents) throw new Error('Source diff unavailable for AI review.')
-      const roles=selectedRoles(review,file,input.roles,input.requirements??'')
+      const task=reviewTasks?await resolveTask(review,cycleSource(db,review,sessionId,input.requirements),signal):null
+      const roles=selectedRoles(review,file,input.roles,task?.prompt??input.requirements??'')
       if (automated(db).has(review.id)||repair.isRunning(project)||jobs.get(consensusKey)?.status==='running'||previous?.status==='running'||roles.some(role=>runningRoles(db).has([review.id,file.fingerprint,role].join(':'))))
         throw new Error('A selected reviewer is already running for this file.')
       if (!nativeReview) throw new Error('Native Harness review is unavailable.')
       const job={sessionId,snapshot:project.id+':'+review.id,status:'running',controller:new AbortController()}
       jobs.set(key,job)
       if(reviewTasks){
-        const task=cycleSource(db,review,sessionId,input.requirements)
         const plan=planReview(review,{requirements:task.prompt,paths:[file.path]})
         plan.files[0].roles=roles;plan.plannedCalls=roles.length
         const config={...settings(db),useCache:input.useCache!==false}
@@ -707,7 +707,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
           save({})
           try {
             const selection=ctx.get?.('agents')?.get(sessionId)?.model?.current?.()??project.modelSelection??ctx.get?.('agentDefaultModel')?.currentSelection()
-            const cacheKey=input.useCache===false?null:reviewerFingerprint({evidence,role,selection})
+            const cacheKey=input.useCache===false||missingRequirements?null:reviewerFingerprint({evidence,role,selection})
             const accepted=[]
             function persist(item,native) {
               signal.throwIfAborted()
@@ -731,7 +731,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
                 onMethodNote:(sourceId,note)=>{if(!methodKeys.has(sourceId))return false;notes.set(sourceId,note);return true},
                 launch:(childId,start)=>launchReviewer?launchReviewer({project,sessionId,review,role,childId,signal},start):start(),
                 onProgress:save,onFinding:persist})
-              save({...result,status:'completed',count:found.size,partial:!dependencyContext.stats.complete,endedAt:Date.now(),methodCacheHits:methodAnalysis.length,methodNotesStored:notes.size})
+              save({...result,status:'completed',count:found.size,partial:missingRequirements||!dependencyContext.stats.complete,endedAt:Date.now(),methodCacheHits:methodAnalysis.length,methodNotesStored:notes.size})
               if(result.complete===true&&dependencyContext.stats.complete)for(const [sourceId,note] of notes)await analysisCache.put(db,'method',methodKeys.get(sourceId),{note}).catch(()=>{})
               if(result.complete===true&&dependencyContext.stats.complete)await analysisCache.put(db,'reviewer',cacheKey,{findings:accepted,stats:result}).catch(()=>{})
             }
@@ -774,7 +774,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     let reviewed=0,cacheHits=0,dependencyHits=0,methodHits=0
     for(const path of plan.selected){
       signal.throwIfAborted();progress({currentPath:path,reviewed,cacheHits,dependencyHits,methodHits})
-      const result=await handle(project,sessionId,{action:'reviewers',id:review.id,path,roles:entries.get(path).roles,requirements:task.prompt,useCache:config.useCache},signal,{deferConsensus:true,evidenceCache})
+      const result=await handle(project,sessionId,{action:'reviewers',id:review.id,path,roles:entries.get(path).roles,requirements:task.prompt,useCache:config.useCache},signal,{deferConsensus:true,evidenceCache,missingRequirements:task.missingRequirements})
       reviewed++;cacheHits+=result.outcomes.filter(run=>run.cached).length
       if(result.outcomes.some(run=>run.dependencyCache==='hit'))dependencyHits++
       methodHits+=result.outcomes.reduce((sum,run)=>sum+(run.methodCacheHits??0),0)
@@ -782,7 +782,17 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     progress({currentPath:null,reviewed,cacheHits,dependencyHits,methodHits,phase:'consensus'})
     if(!reviewed)return {status:'completed',reviewed,cacheHits,dependencyHits,methodHits,counts:null}
     const report=await consensus.run({db,project,review,sessionId,signal,evidenceCache})
-    return {status:report.status==='completed'?'completed':'partial',reviewed,cacheHits,dependencyHits,methodHits,reportId:report.id,counts:report.counts}
+    return {status:report.status==='completed'?'completed':'partial',reviewed,cacheHits,dependencyHits,methodHits,reportId:report.id,counts:report.counts,
+      ...(task.missingRequirements?{error:'Original Codex requirements unavailable. Enter the task requirements and rerun the review.'}:{})}
+  }
+  // Resolve only for opted-in model calls. The persisted task snapshot keeps
+  // the original metadata, never a copy of the Codex conversation.
+  async function resolveTask(review,task,signal){
+    const codex=ctx.get?.('codexReview')
+    if(!codex||!review.task||task.prompt?.trim()&&!/^Codex · \d+$/.test(task.prompt))return task
+    const prompt=await codex.requirements(review.task,signal).catch(()=>undefined)
+    signal.throwIfAborted()
+    return {...task,prompt:prompt??'',missingRequirements:!prompt}
   }
   function cycleSource(db,review,sessionId,requirements){
     const source=review.task?.session_id===sessionId?review.task:reviewTasks?.anchor(sessionId)
@@ -826,6 +836,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }catch(error){job.status=job.controller.signal.aborted?'aborted':'error';job.error=string(error.message,400);throw error}
   }
   async function startPlannedTask({db,project,review,task,config,signal}){
+    task=await resolveTask(review,task,signal)
     const plan=planReview(review,{requirements:task.prompt??'',limit:config.limit,smart:config.smartReview})
     if(!plan.selected.length)return {reviewId:review.id,status:'completed',plan,reviewed:0}
     const {record}=await startCycle({db,project,review,task,plan,signal,execute:({sessionId,signal:control,progress})=>runPlannedReview({db,project,review,sessionId,task,config,plan,signal:control,progress})})

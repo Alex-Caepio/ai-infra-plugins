@@ -38,8 +38,12 @@ export function dependencyFingerprint(review,file,rows) {
   return hash.digest('hex')
 }
 
+function knownModel(selection) {
+  return selection?.provider && selection.model && !(selection.provider==='codex' && selection.model==='default')
+}
+
 export function reviewerFingerprint({evidence,role,selection}) {
-  if(!evidence.dependencyCache?.key||!evidence.dependencyContext.stats.complete||!selection?.provider||!selection?.model)return null
+  if(!evidence.dependencyCache?.key||!evidence.dependencyContext.stats.complete||!knownModel(selection))return null
   return digest([VERSION,role,reviewInstructions(reviewers[role]),selection,evidence.dependencyCache.key,evidence.requirements,evidence.coverage,evidence.cycles,evidence.repairValidation?.fingerprint??null,
     (evidence.previousFindings??[]).map(({path,side,line,title,explanation,fix,verification,state,role,related})=>({path,side,line,title,explanation,fix,verification,state,role,related}))])
 }
@@ -49,7 +53,7 @@ export function reviewerFingerprint({evidence,role,selection}) {
 // and role. A changed downstream method still participates in the full review.
 export function methodFingerprints(context,role,selection) {
   const result=new Map()
-  if(!selection?.provider||!selection.model)return result
+  if(!knownModel(selection))return result
   const unchanged=context.sources.filter(block=>block.phases.includes('before')&&block.phases.includes('after'))
   const candidates=new Set(unchanged.map(block=>block.id)),neighborhood=new Map(unchanged.map(block=>[block.id,[]]))
   for(const phase of context.phases){

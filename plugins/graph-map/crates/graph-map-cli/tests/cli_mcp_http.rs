@@ -313,7 +313,10 @@ fn cli_and_mcp_16_tools_and_plugin_cwd_guard() {
 
     // Binary MCP guard check when spawned with cwd inside a simulated plugin dir under a git ancestor!
     let plugin_parent = tmp.path().join("marketplace");
-    fs::create_dir_all(&plugin_parent).unwrap();
+    for path in [".claude-plugin", ".agents/plugins"] {
+        fs::create_dir_all(plugin_parent.join(path)).unwrap();
+        fs::write(plugin_parent.join(path).join("marketplace.json"), "{}").unwrap();
+    }
     git(&plugin_parent, &["init", "-q"]);
     let plugin_dir = plugin_parent.join("plugins/graph-map/.codex-plugin");
     fs::create_dir_all(&plugin_dir).unwrap();
@@ -329,6 +332,23 @@ fn cli_and_mcp_16_tools_and_plugin_cwd_guard() {
         .unwrap();
     let mut g_in = guard_child.stdin.take().unwrap();
     let mut g_out = BufReader::new(guard_child.stdout.take().unwrap());
+    rpc_call(
+        &mut g_in,
+        &mut g_out,
+        json!({"jsonrpc":"2.0","id":9,"method":"initialize","params":{
+            "rootUri":format!("file://{}",plugin_parent.display())
+        }}),
+    );
+    // A Git checkout of a marketplace can be selected explicitly, even when
+    // the MCP server itself runs from a plugin directory in that checkout.
+    let checkout = rpc_call(
+        &mut g_in,
+        &mut g_out,
+        json!({"jsonrpc":"2.0","id":0,"method":"tools/call","params":{
+            "name":"graph_status","arguments":{"project":plugin_parent,"check":true}
+        }}),
+    );
+    assert_eq!(checkout["result"]["isError"], false, "{checkout}");
     for bad_args in [
         json!({}),
         json!({"project": ""}),
@@ -337,6 +357,7 @@ fn cli_and_mcp_16_tools_and_plugin_cwd_guard() {
         json!({"project": "./."}),
         json!({"project": ".."}),
         json!({"project": plugin_root.to_string_lossy()}),
+        json!({"project": plugin_parent.join("plugins")}),
     ] {
         writeln!(
             g_in,
@@ -362,7 +383,9 @@ fn cli_and_mcp_16_tools_and_plugin_cwd_guard() {
 
     // Isolated `.codex/plugins/cache/...` and `.gemini/config/plugins/...` (Antigravity) cwds also enforce the guard.
     let fake_cache = tmp.path().join(".codex/plugins/cache/mkt/graph-map/0.2.0");
-    fs::create_dir_all(&fake_cache).unwrap();
+    fs::create_dir_all(fake_cache.join(".agents/plugins")).unwrap();
+    fs::write(fake_cache.join(".agents/plugins/marketplace.json"), "{}").unwrap();
+    git(&fake_cache, &["init", "-q"]);
     let fake_agy = tmp.path().join(".gemini/config/plugins/graph-map");
     fs::create_dir_all(fake_agy.join("bin")).unwrap();
     fs::write(fake_agy.join("plugin.json"), "{\"name\":\"graph-map\"}").unwrap();
@@ -382,7 +405,12 @@ fn cli_and_mcp_16_tools_and_plugin_cwd_guard() {
             .unwrap();
         let mut c_in = cache_child.stdin.take().unwrap();
         let mut c_out = BufReader::new(cache_child.stdout.take().unwrap());
-        for bad in [json!({}), json!({"project": "."}), json!({"project": "./."})] {
+        for bad in [
+            json!({}),
+            json!({"project": "."}),
+            json!({"project": "./."}),
+            json!({"project": guard_cwd}),
+        ] {
             writeln!(
                 c_in,
                 "{}",

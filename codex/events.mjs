@@ -108,9 +108,10 @@ export function safeHook(input, root) {
   if (validSessionId(input.turn_id)) event.turn_id = input.turn_id
   if (validSessionId(input.agent_id)) event.agent_id = input.agent_id
   const kind = input.hook_event_name
+  if ((kind==='Stop'||kind==='Interrupt') && validSessionId(input.remoteTurnId)) event.remoteTurnId=input.remoteTurnId
   if (kind === 'UserPromptSubmit') {
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
-    if (prompt && prompt.length <= 8192) event.codexPromptHash = sha(prompt)
+    if (prompt) event.codexPromptHash = sha(prompt)
     else if (/^[0-9a-f]{64}$/.test(input.codexPromptHash)) event.codexPromptHash = input.codexPromptHash
   } else if (kind === 'PreToolUse' || kind === 'PostToolUse') {
     event.tool_use_id = nameOf(input.tool_use_id)
@@ -229,6 +230,15 @@ export function createCodexEvents({root, stateDirectory = defaultStateDirectory(
     return info
   }
   const sessionQuery = {
+    // The local log holds only the identity and digest. An opted-in review
+    // can match them against the original text in the project-bound thread.
+    reviewTurn(id,seq) {
+      const [start,message]=page.all(id,seq,seq+2).map(readEvent)
+      if (start?.type!=='turn/start' || start.seq!==seq || message?.type!=='user/message' ||
+          start.data.turn!==message.data.turn || !message.data.codexPromptHash) return
+      return {threadId:required(id).threadId??id,turnId:start.data.turnId,
+        matches:text=>typeof text==='string' && sha(text.trim())===message.data.codexPromptHash}
+    },
     async listEvents(id) {
       return page.all(id,0,required(id).seq+1).map(readEvent)
     },
@@ -238,7 +248,7 @@ export function createCodexEvents({root, stateDirectory = defaultStateDirectory(
       const turnOutline = db.prepare("SELECT seq,data FROM events WHERE session=? AND type='turn/start' AND seq<=? ORDER BY seq")
         .all(id,cursor).map(({seq,data}) => {
           const {turn,turnId} = JSON.parse(data)
-          return {seq,turn,turnId,prompt:'Codex · '+turn}
+          return {seq,turn,turnId,prompt:''}
         })
       return {
         cursor, header:{id,cwd:root,agentPreset:info.agentPreset},
@@ -269,7 +279,11 @@ export function createCodexEvents({root, stateDirectory = defaultStateDirectory(
       owner.status = kind
       delete owner.edits
       delete owner.workerTurn
-      add(owner,'turn/end',{reason:{kind}})
+      // Workbench turns open before the App Server assigns its own ID.
+      // Index that second ID too, so importing the thread cannot replay it.
+      const remote=input.remoteTurnId
+      const alias=remote && !find.get(owner.id,'turn:'+remote) ? 'turn:'+remote : null
+      add(owner,'turn/end',{reason:{kind}},alias)
     }
     function start(owner,turnId) {
       if (owner.turnId === turnId || find.get(owner.id,'turn:'+turnId)) return
@@ -428,7 +442,7 @@ export function createCodexEvents({root, stateDirectory = defaultStateDirectory(
         for (const row of next.all(cursor)) {
           if (closed || !watchers.has(stop)) return
           cursor=row.cursor
-          if (row.source!==source) await dispatch({session:row.session,...readEvent(row)},emit)
+          if (row.source!==source && row.source!=='history') await dispatch({session:row.session,...readEvent(row)},emit)
         }
       } finally { reading=false }
     }
@@ -446,22 +460,23 @@ export function createCodexEvents({root, stateDirectory = defaultStateDirectory(
   }
 
   // thread/read may include entire messages, tool arguments and diff bodies.
-  // Project only finished historical turns on first attach, without triggering
-  // live checkpoints or assigning old edits to today's graph.
+  // Append unseen finished turns without renumbering existing graph cursors.
+  // Never synthesize a stop for an active turn to make room for an import.
   function importThread(thread) {
     const base={cwd:thread.cwd,session_id:thread.id}
     safeHook({...base,hook_event_name:'SessionStart'},root)
     return transaction(()=>{
-      if (load(thread.id)?.turn || !Array.isArray(thread.turns)) return 0
+      if (load(thread.id)?.status==='running' || !Array.isArray(thread.turns)) return 0
       let imported=0
       for (const turn of thread.turns) {
         if (!validSessionId(turn.id) || !['completed','interrupted','failed'].includes(turn.status)) continue
+        if (find.get(thread.id,'turn:'+turn.id)) continue
         const at=natural(turn.startedAt), end=natural(turn.completedAt)
         if (!at || !end || at>end || end>8640000000000) continue
         const items=Array.isArray(turn.items) ? turn.items : []
         const project=(hook_event_name,extra,time)=>store(safeHook({
           ...base,hook_event_name,turn_id:turn.id,...extra,
-        },root),source,time)
+        },root),'history',time)
         const user=items.find(item=>item.type==='userMessage')
         project('UserPromptSubmit',{prompt:user?.content?.find(part=>part.type==='text')?.text},at*1000)
         for (const item of items) {

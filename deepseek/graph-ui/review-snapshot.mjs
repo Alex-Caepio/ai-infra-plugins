@@ -34,22 +34,40 @@ async function revision(root, ref, signal) {
   return id
 }
 
-async function safeFile(root, path) {
+// Compare uncopied working files with Git's blob IDs. Hash exactly the size
+// observed on the open descriptor, without running filters or buffering a blob.
+async function largeBlob(fd, size, format, signal) {
+  const digest = createHash(format).update('blob ' + size + '\0')
+  const buffer = Buffer.allocUnsafe(128 * 1024)
+  let binary = false
+  for (let offset = 0; offset < size;) {
+    signal.throwIfAborted()
+    const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, size - offset), offset)
+    if (!bytesRead) throw new Error('Working tree changed during capture.')
+    const chunk = buffer.subarray(0, bytesRead)
+    digest.update(chunk)
+    binary ||= chunk.includes(0)
+    offset += bytesRead
+  }
+  return { unsupported:true, oid:digest.digest('hex'), binary }
+}
+
+async function safeFile(root, path, format, signal) {
   const full = join(root, path)
   try {
     const info = await lstat(full)
     if (!info.isFile() || await realpath(full) !== full) return { unsupported: true }
-    if (info.size > maxFile) return { unsupported: true, reason: 'File exceeds review size limit' }
     const fd = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const current = await fd.stat()
-      if (!current.isFile() || current.size > maxFile) return { unsupported: true }
-      const bytes = await fd.readFile()
+      if (!current.isFile() || (current.size > maxFile && !format)) return { unsupported: true }
+      const entry = current.size > maxFile ? await largeBlob(fd, current.size, format, signal) : { bytes:await fd.readFile() }
       const after = await fd.stat()
-      if (bytes.length > maxFile || current.mtimeMs !== after.mtimeMs || current.size !== after.size) throw new Error('Working tree changed during capture.')
-      return { bytes, mode: (current.mode & 0o111) ? '100755' : '100644' }
+      if (entry.bytes?.length > maxFile || current.mtimeMs !== after.mtimeMs || current.size !== after.size || current.mode !== after.mode) throw new Error('Working tree changed during capture.')
+      return { ...entry, mode: (current.mode & 0o111) ? '100755' : '100644' }
     } finally { await fd.close() }
   } catch (error) {
+    signal?.throwIfAborted()
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null
     if (error.message === 'Working tree changed during capture.') throw error
     return { unsupported: true }
@@ -93,7 +111,7 @@ async function materialize(root, dest, ref, signal) {
     signal.throwIfAborted()
     if (!entry || !reviewPath(path)) return
     if (entry.unsupported || !entry.bytes || bytes + entry.bytes.length > maxBytes) {
-      entries.set(path, { mode: entry.mode, unsupported: true, oid: entry.oid })
+      entries.set(path, { mode: entry.mode, unsupported: true, oid: entry.oid, binary: entry.binary })
       missing.push(path)
       return
     }
@@ -105,14 +123,20 @@ async function materialize(root, dest, ref, signal) {
     entries.set(path, { digest: hash(content), size: content.length, mode: entry.mode })
   }
   if (ref === 'work') {
-    const raw = (await git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], signal)).stdout
+    const format = (await git(root, ['rev-parse', '--show-object-format'], signal)).stdout.trim()
+    // Match Context Graph's runtime directories at the project root. Git applies
+    // these exclusions to untracked files only, preserving tracked project files.
+    const raw = (await git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard',
+      '--exclude=/memory-bank/local/', '--exclude=/project-brain/local/', '--exclude=/project-brain/control/',
+      '--exclude=/project-brain/dynamic/', '--exclude=/project-brain/indexes/', '--exclude=/project-brain/archive/',
+    ], signal)).stdout
     const paths = [...new Set(raw.split('\0').filter(reviewPath))].sort()
     if (paths.length > maxFiles) throw new Error('Too many files for a review snapshot.')
     // Copy only the regular files Git knows about. Symlinks and submodules
     // are recorded as unavailable and never traversed by the indexer.
     for (let i = 0; i < paths.length; i += 32) {
       const group = paths.slice(i, i + 32)
-      const values = await Promise.all(group.map(path => safeFile(root, path)))
+      const values = await Promise.all(group.map(path => safeFile(root, path, format, signal)))
       for (let j = 0; j < group.length; j++) await add(group[j], values[j])
     }
   } else {
@@ -289,11 +313,16 @@ async function compare({ root, binary, base, head, signal, baseline, terminal, s
     signal.throwIfAborted()
     const oldSymbols = Map.groupBy(before.symbols, s => s.path), newSymbols = Map.groupBy(after.symbols, s => s.path)
     const files = [], contents = Object.create(null)
+    const omitted = new Set([...left.missing, ...right.missing])
+    let unchangedBinaries = 0
     let budget = maxChangedText
     for (const path of [...new Set([...left.entries.keys(), ...right.entries.keys()])].sort()) {
       const a = left.entries.get(path), b = right.entries.get(path)
       if (a && b && !a.unsupported && !b.unsupported && a.digest === b.digest && a.mode === b.mode) continue
-      if (a?.unsupported && b?.unsupported && a.oid && a.oid === b.oid && a.mode === b.mode) continue
+      if (a?.unsupported && b?.unsupported && a.oid && a.oid === b.oid && a.mode === b.mode) {
+        if (a.binary || b.binary) unchangedBinaries++
+        continue
+      }
       const status = a?.unsupported || b?.unsupported ? 'unknown' : !a ? 'added' : !b ? 'removed' : 'modified'
       const file = { path, status, fingerprint: hash(JSON.stringify([path, a, b])), additions: null, deletions: null, symbols: [], diffAvailable: false }
       files.push(file)
@@ -314,10 +343,11 @@ async function compare({ root, binary, base, head, signal, baseline, terminal, s
     // phases allows historical review even when the working tree or refs move.
     await archiveSources(sourceDirectory, beforeRoot, left.entries, reachableReviewFiles(before, changedPaths), signal)
     await archiveSources(sourceDirectory, afterRoot, right.entries, reachableReviewFiles(after, changedPaths), signal)
-    const complete = before.complete && after.complete && !left.missing.length && !right.missing.length
+    // Omitted source can hide dependencies. Unchanged binary artifacts cannot.
+    const complete = before.complete && after.complete && omitted.size === unchangedBinaries
     return { version: 1, id: hash(JSON.stringify([baseId, headId, left.fingerprint, right.fingerprint])),
       base: baseId, head: headId, workFingerprint: right.fingerprint, files, contents, versions: { before: left.entries, after: right.entries },
-      before, after, complete, omitted: new Set([...left.missing, ...right.missing]).size,
+      before, after, complete, omitted: omitted.size,
       cycles: evaluateGraph({ before, after, complete }) }
   } finally { await rm(temp, { recursive: true, force: true }) }
 }

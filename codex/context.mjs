@@ -11,7 +11,13 @@ export function testShell(root, codex = 'codex') {
       const dir = relative(root,workdir)
       if (isAbsolute(dir) || dir === '..' || dir.startsWith('..'+sep) || !/^[a-zA-Z0-9._/ -]+$/.test(command)) throw new Error('Invalid test plan.')
       const clean = Object.fromEntries(['PATH','HOME','CODEX_HOME','LANG','TMPDIR'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))
-      const child = spawn(codex,['sandbox','-C',workdir,'--permission-profile',':workspace','--',...command.split(' ')],{
+      const argv = [codex,'sandbox','-C',workdir,'--permission-profile',':workspace','--',...command.split(' ')]
+      // On Linux, spawn's "pipe" uses Unix sockets. Node inside Codex can exit
+      // with code 0 but write nothing to those sockets. Forward ordinary pipes
+      // to the bounded readers below. The entire Codex command stays in argv.
+      if (process.platform === 'linux')
+        argv.unshift('/bin/bash','-c','exec "$@" > >(/bin/cat) 2> >(/bin/cat >&2)','graph-map-tests')
+      const child = spawn(argv[0],argv.slice(1),{
         cwd:workdir,env:{...clean,...env,AI_INFRA_INTERNAL_CODEX:'1'},stdio:['ignore','pipe','pipe'],detached:true,
       })
       let timedOut = false

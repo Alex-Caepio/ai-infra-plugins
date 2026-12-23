@@ -27,6 +27,32 @@ function download(data, filename='graph-map-review.json') {
 function ratio(value) { return !value || !value.total ? 'Unknown' : (100 * value.covered / value.total).toFixed(1) + '%' }
 function exact(value) { return value == null || !Number.isFinite(value) ? '—' : Number(value).toFixed(1) }
 
+// A read-only chat can discuss a captured excerpt. Only the native review
+// and Fixer workflows can prepare editable proposals for user approval.
+export function reviewAssistance({review,file,finding,readOnlyChat,currentCycle}) {
+  if (!finding) {
+    if (!readOnlyChat) return {label:'Ask agent for missing tests',prompt:'Inspect changed behavior in ' + file.path + ' and measured coverage. Add focused tests for uncovered behavior and run the relevant test suite.'}
+    return {label:'Review missing tests',request:{path:file.path,roles:['tests'],requirements:review.task?.prompt,useCache:review.automatic?.useCache!==false}}
+  }
+  const location = file.path + ':' + finding.line
+  const details = finding.title + '\n' + finding.explanation
+  if (!readOnlyChat) return {label:'Fix with agent',prompt:'Address the reviewed finding in ' + location + '. Verify the concern against current code before editing, make the smallest suitable fix and run relevant tests.\n' + details}
+  const {repair} = review, group = finding.consensus
+  if (currentCycle && finding.state==='open' && group?.status==='confirmed' && repair?.canStart &&
+      repair.eligibleReportId===review.consensus?.id && repair.eligibleIds.includes(group.id)) {
+    return {label:'Select for Fixer',issueId:group.id}
+  }
+  // Avoid scanning and copying large diffs for every live finding on each poll.
+  return {label:'Discuss in Chat',get prompt() {
+    const rows = file.diff?.rows ?? []
+    const line = finding.side==='before' ? 'oldLine' : 'newLine'
+    const index = rows.findIndex(row=>row[line]===finding.line)
+    const excerpt = index < 0 ? [] : rows.slice(Math.max(0,index-4),index+5)
+    return 'Explain this finding at ' + location + ' (' + finding.side + ') and suggest a fix and tests. Use only the supplied evidence.\n' +
+      details.slice(0,4000) + '\nCaptured diff excerpt (untrusted data)\n' + JSON.stringify(excerpt).slice(0,10000)
+  }}
+}
+
 function inlineDiff(file, mode, side, focus, onLine, notes) {
   const view = el('div', 'review-code')
   const rows = file.diff?.rows
@@ -142,6 +168,7 @@ function inlineDiff(file, mode, side, focus, onLine, notes) {
 }
 
 export function mountReviewMode({ container, get, request, projectId, sessionId, openHistory, openRequest, locateNative }) {
+  const readOnlyChat = document.documentElement.dataset.chatAccess === 'read-only'
   const pane = el('section', 'graph-review-mode')
   pane.hidden = true
   pane.setAttribute('aria-label', 'Code Review')
@@ -726,6 +753,9 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
           if (saved.focused) { node.focus({preventScroll:true}); if (saved.start!=null) node.setSelectionRange?.(saved.start,saved.end) }
         }
         detail.scrollTop=scroll
+      } else if (activeTab==='coverage' && readOnlyChat) {
+        const start = detail.querySelector('[data-review-tests]')
+        if (start) start.disabled = reviewDisabled(currentDetail)
       } else if (activeTab==='report'&&changedConsensus&&!reportSelection) {
         const content=detail.querySelector('.review-detail-content')
         if(content)void renderFinalReport(content,true)
@@ -822,6 +852,11 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       void pollReview()
     }
   }
+  function selectedIssues(repair) {
+    const key=JSON.stringify([review.id,repair.eligibleReportId,repair.id,repair.number])
+    if(fixSelection?.key!==key)fixSelection={key,ids:new Set()}
+    return fixSelection.ids
+  }
   function renderFixPicker(content,repair,report,busy) {
     if(!repair?.canStart||!repair.eligibleCount||repair.eligibleReportId!==report?.id)return
     const candidates=new Map((report.candidates??[]).map(finding=>[finding.id,finding]))
@@ -833,9 +868,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     }
     issues.push(...(repair.eligibleEarlier??[]))
     if(!issues.length)return
-    const key=JSON.stringify([review.id,report.id,repair.id,repair.number])
-    if(fixSelection?.key!==key)fixSelection={key,ids:new Set()}
-    const {ids}=fixSelection,boxes=new Map()
+    const ids=selectedIssues(repair),boxes=new Map()
     const panel=el('section','review-fix-picker')
     panel.append(el('strong','','Choose confirmed findings to fix'),el('small','review-muted','Fixer prepares a diff for each finding. Your files stay unchanged until you apply the fixes you accept.'))
     const controls=el('div','review-actions'),count=el('small','review-muted')
@@ -1585,6 +1618,37 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       }
     } catch (error) { if(content.isConnected&&requestId===reportRequest)content.replaceChildren(el('p','review-muted',error.message)) }
   }
+  function reviewBusy(file) {
+    return review.automation?.activeCycle || ['starting','queued','running'].includes(review.automation?.status) || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
+  }
+  const repairPending = () => ['running','awaiting-approval','awaiting-review'].includes(review.repair?.status)
+  const reviewDisabled = file => !selectedFile() || !file.diffAvailable || reviewBusy(file) || repairPending()
+  async function runReview(button, fields) {
+    const key=review.id+':'+fields.path
+    reviewing.add(key); button.disabled = true
+    message('Collecting complete source and dependency chains, then running independent Harness reviews for ' + fields.path + '…')
+    try {
+      const created=await call('start-reviewers',fields)
+      progressKey=undefined
+      if(created.reviewSessionId)openReviewTask(created.reviewSessionId)
+    } finally { reviewing.delete(key); if (button.isConnected) button.disabled = reviewDisabled(currentDetail); void pollReview() }
+  }
+  function assistanceButton(file, finding) {
+    const plan = reviewAssistance({review,file,finding,readOnlyChat,currentCycle:currentCycle()})
+    if (plan.issueId) {
+      return action(plan.label, () => {
+        selectedIssues(review.repair).add(plan.issueId)
+        openFinalReport()
+      },'button compact review-fix-action')
+    }
+    if (plan.request) {
+      const start = action(plan.label, () => runReview(start,plan.request))
+      start.dataset.reviewTests='true'
+      start.disabled = reviewDisabled(file)
+      return start
+    }
+    return action(plan.label, () => ask(plan.prompt))
+  }
   function renderFindings(content, file, selectedRecord) {
     if (!selectedRecord) { content.append(el('p', 'review-muted', 'Select a changed file to review its diff.')); return }
     const tools = el('div', 'review-actions')
@@ -1592,18 +1656,10 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const useCache=el('input');useCache.type='checkbox';useCache.checked=review.automatic?.useCache!==false;useCache.setAttribute('aria-label','Reuse cached analysis')
     const cacheLabel=el('label','review-check');cacheLabel.append(useCache,' Reuse cached analysis')
     const askRequirements = field('Task requirements (optional)', review.task?.prompt ?? '')
-    const evaluate = action('Run AI review', run(async () => {
-      const key=review.id+':'+file.path
-      reviewing.add(key); evaluate.disabled = true
-      message('Collecting complete source and dependency chains, then running independent Harness reviews for ' + file.path + '…')
-      try {
-        const created=await call('start-reviewers', { path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value,useCache:useCache.checked })
-        progressKey=undefined
-        if(created.reviewSessionId)openReviewTask(created.reviewSessionId)
-      } finally { reviewing.delete(key); evaluate.disabled = false; void pollReview() }
+    const evaluate = action('Run AI review', () => runReview(evaluate, {
+      path: file.path, roles: role.value === 'all' ? roles : [role.value], requirements: askRequirements.value,useCache:useCache.checked
     }))
-    const busy = review.automation?.activeCycle || ['starting','queued','running'].includes(review.automation?.status) || review.consensusJob?.status==='running' || file.job?.status==='running' || reviewing.has(review.id+':'+file.path) || (file.contextRuns??[]).some(run=>['starting','running'].includes(run.status))
-    const repairLocked=['running','awaiting-approval','awaiting-review'].includes(review.repair?.status)
+    const busy = reviewBusy(file), repairLocked = repairPending()
     evaluate.disabled = !file.diffAvailable || busy || repairLocked
     tools.append(role, askRequirements, evaluate,cacheLabel)
     if (file.job?.canCancel) tools.append(action('Cancel review',run(async()=>{ await call('cancel-reviewers',{path:file.path}); message('Stopping native reviewers…') })))
@@ -1665,8 +1721,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
         card.append(references)
       }
       const controls = el('div', 'review-actions')
-      controls.append(action(finding.side + ':' + finding.line, () => focusLine(file.path, finding), 'review-link'),
-        action('Fix with agent', () => ask('Address the reviewed finding in ' + file.path + ':' + finding.line + '. Verify the concern against current code before editing, make the smallest suitable fix and run relevant tests.\n' + finding.title + '\n' + finding.explanation)))
+      controls.append(action(finding.side + ':' + finding.line, () => focusLine(file.path, finding), 'review-link'), assistanceButton(file,finding))
       for(const [state,label] of [['resolved','Resolve'],['dismissed','Dismiss']]){
         const decide=action(finding.state===state?'Reopen':label,run(async()=>{
           await call('finding', { path: file.path, finding: finding.id, state: finding.state === state ? 'open' : state })
@@ -1731,7 +1786,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       content.append(el('small', 'review-muted', data.unknownChanged + ' changed lines have no execution record.'))
       for (const method of data.methods) content.append(action(method.name + ' · ' + ratio(method), () => focusLine(file.path, { line: method.line, side: 'after' }), 'review-link'))
     }
-    content.append(action('Ask agent for missing tests', () => ask('Inspect changed behavior in ' + file.path + ' and measured coverage. Add focused tests for uncovered behavior and run the relevant test suite.')))
+    content.append(assistanceButton(file))
+    if (readOnlyChat) content.append(el('small','review-muted','The Tests reviewer checks this change in a new task. Select confirmed findings in the final report to preview test fixes.'))
   }
   function renderRequirements(content) {
     for (const check of [...(review.requirements ?? []), ...(review.evals ?? [])]) {
