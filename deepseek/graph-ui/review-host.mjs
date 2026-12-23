@@ -799,6 +799,19 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     const prior=latestAutomation(db,review.id)
     return {session_id:sessionId,turn_seq:source?.turn_seq??(prior?.reviewSessionId===sessionId?prior.turnSeq:null),prompt:typeof requirements==='string'?string(requirements,4000):review.task?.prompt??''}
   }
+  // Read only this cycle's report for the chat. Keep source, diffs and peer
+  // transcripts out of the saved conversation and the automation record.
+  function chatReport(db,review,id){
+    const {report}=consensus.getReport(db,review,id)
+    if(!report)return {recommendation:'pending'}
+    const candidates=new Map(report.candidates.map(item=>[item.id,item]))
+    const open=report.applied?report.groups.filter(group=>group.state==='open'&&group.status!=='rejected'):[]
+    const findings=open.slice(0,20).map(({primary,status})=>{
+      const {path,line,side,severity,title,explanation}=candidates.get(primary)
+      return {path,line,side,severity,status,title:string(title,200),explanation:string(explanation,500)}
+    })
+    return {recommendation:report.recommendation,coverage:report.coverage,findings,omittedFindings:open.length-findings.length}
+  }
   async function startCycle({db,project,review,task,plan,signal,executionSignal,kind='review',rootReviewId,onUpdate,execute}){
     const prior=latestAutomation(db,review.id),ancestor=review.repair?.sourceReviewId?latestAutomation(db,review.repair.sourceReviewId):null
     const root=rootReviewId??prior?.rootReviewId??ancestor?.rootReviewId??review.repair?.sourceReviewId??review.id
@@ -814,7 +827,8 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     if(reviewTasks){
       try{
-        const scheduled=await reviewTasks.schedule({project,record,requirements:task.prompt,signal,executionSignal,update,execute:({sessionId,turnSeq,signal:control})=>{
+        const scheduled=await reviewTasks.schedule({project,record,requirements:task.prompt,signal,executionSignal,update,
+          chatReport:id=>chatReport(db,review,id),execute:({sessionId,turnSeq,signal:control})=>{
           db.prepare('INSERT OR REPLACE INTO task_reviews VALUES(?,?,?)').run(sessionId,turnSeq,review.id)
           return execute({sessionId,signal:control,progress:update})
         }})

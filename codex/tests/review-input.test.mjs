@@ -36,13 +36,15 @@ async function appServer() {
     if(method==='turn/start'){
       const turn={id:crypto.randomUUID(),status:'completed'}
       respond({turn})
+      if(params.input[0].text.startsWith('Graph Map has finished.'))
+        send({method:'item/completed',params:{threadId:params.threadId,turnId:turn.id,item:{type:'agentMessage',text:'Summary ready'}}})
       return send({method:'turn/completed',params:{threadId:params.threadId,turn}})
     }
     respond({})
   })
 }
 
-async function fixture(t) {
+async function fixture(t,{finding}={}) {
   const dir=await mkdtemp(join(tmpdir(),'codex-review-input-')),root=join(dir,'project')
   await mkdir(root)
   const file=join(root,'calc.js'),input=join(dir,'input.json')
@@ -55,12 +57,17 @@ async function fixture(t) {
   const {ctx,emit,close}=createContext(root,events)
   const native=installNative(ctx,{root,events,emit,command:process.execPath,env:{REVIEW_INPUT:input},
     args:['--input-type=module','-e','await ('+appServer.toString()+')()']})
-  const calls=[]
+  const calls=[],reports=new Map()
   const reviewTasks=createReviewTaskManager(ctx)
+  ctx.on('session/event',(session,event)=>{
+    if(event.type==='assistant/message'&&reviewTasks.isTask(session))
+      reports.set(session.id,ctx.get('aiInfraReviewTaskBroker').report(session.id))
+  })
   const project={root,id:'abcdef1234567890'}
   const service=createCodeReview({ctx,reviewTasks,directory:join(dir,'review'),
     binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),
-    nativeReview:{async run({evidence,role}){
+    nativeReview:{async run({evidence,role,onFinding}){
+      if(finding&&!calls.length)assert.ok(onFinding(finding).accepted)
       calls.push({requirements:evidence.requirements,role})
       return {complete:true,childSessionId:randomUUID()}
     }}})
@@ -92,7 +99,7 @@ async function fixture(t) {
     assert.ok(!JSON.stringify([review.task,events.sessions(),await events.sessionQuery.listEvents(id)]).includes(prompt))
     return {calls:[...calls],result:review.automation}
   }
-  return {cycle,service,project,signal,events,file,input,calls}
+  return {cycle,service,project,signal,events,file,input,calls,reports}
 }
 
 test('Start AI review creates a new Codex task for the displayed Git snapshot with automatic review off',async t=>{
@@ -109,6 +116,7 @@ test('Start AI review creates a new Codex task for the displayed Git snapshot wi
   assert.equal(calls.length,0)
   const created=await call(reviewLaunch(snapshot).request)
   assert.ok(created.reviewSessionId)
+  assert.equal(events.session(created.reviewSessionId).threadId,created.reviewSessionId)
   assert.notEqual(created.reviewSessionId,id)
   let linked
   do {
@@ -119,6 +127,19 @@ test('Start AI review creates a new Codex task for the displayed Git snapshot wi
   assert.equal(linked.id,snapshot.id)
   assert.equal(linked.automation.status,'completed')
   assert.ok(calls.length>0)
+})
+
+test('the review chat receives scoped findings and coverage without copying diff bodies into the task log',async t=>{
+  const finding={line:1,side:'after',severity:'medium',title:'Rounding behavior',explanation:'Verify half values.'}
+  const {cycle,reports,events}=await fixture(t,{finding})
+  const {result}=await cycle('Round up','model-a')
+  await t.waitFor(()=>assert.ok(reports.has(result.reviewSessionId)),{timeout:3000})
+  const report=reports.get(result.reviewSessionId)
+  assert.equal(report.reviewId,result.reviewId)
+  assert.equal(report.coverage.reviewedFiles,1)
+  assert.deepEqual(report.findings,[{...finding,path:'calc.js',status:'unverified'}])
+  assert.doesNotMatch(JSON.stringify(report),/Math\.round/)
+  assert.doesNotMatch(JSON.stringify([result.summary,await events.sessionQuery.listEvents(result.reviewSessionId)]),/Rounding behavior/)
 })
 
 test('automatic Codex review loads only the matching requirement and caches by actual model and requirement',async t=>{
