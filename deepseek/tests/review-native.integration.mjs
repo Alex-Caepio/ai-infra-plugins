@@ -30,7 +30,7 @@ async function runWebFixture(options,patch,resultPath){
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL')
   }
 }
-async function executeFixture(t,{verifyRepair=false,loopScenario=false,web=false,rejectSecond=false}={}){
+async function executeFixture(t,{verifyRepair=false,loopScenario=false,web=false,rejectSecond=false,reviseFirst=false}={}){
   const directory=await mkdtemp(join(tmpdir(),'dsh-native-review-')),root=join(directory,'project')
   t.after(()=>rm(directory,{recursive:true,force:true}))
   await mkdir(root)
@@ -43,7 +43,7 @@ async function executeFixture(t,{verifyRepair=false,loopScenario=false,web=false
   await run('git',['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','Initial'],options)
   await writeFile(join(root,'a.js'),'export function a() { return 2 }\n'+(selective?'export function b() { return 5 }\n':''))
   const patch=join(directory,'fixture.yml')
-  await writeFile(patch,JSON.stringify([{id:'session-title-llm',disabled:true},{insert:[{id:'review-native-fixture',name:join(import.meta.dirname,'review-native-fixture.mjs'),config:{root,directory,verifyRepair,loopScenario,web,rejectSecond,binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')}}]}]))
+  await writeFile(patch,JSON.stringify([{id:'session-title-llm',disabled:true},{insert:[{id:'review-native-fixture',name:join(import.meta.dirname,'review-native-fixture.mjs'),config:{root,directory,verifyRepair,loopScenario,web,rejectSecond,reviseFirst,binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')}}]}]))
   if(web)return runWebFixture(options,patch,join(directory,'review-result.json'))
   await run('dsh',['headless','--patch',patch,'--json','Native code review fixture'],options)
   return JSON.parse(await readFile(join(directory,'review-result.json'),'utf8'))
@@ -136,6 +136,45 @@ for(const {web,rejectSecond} of [{web:false},{web:true},{web:false,rejectSecond:
   for(const verifier of repair.verifiers){const child=reReviewExecution.runs.find(run=>run.sessionId===verifier.childSessionId);assert.ok(child);assert.equal(child.status,'completed');assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_review_report')))}
 })
 
+
+test('Web sends a line comment to a fresh native Fixer and preserves the other same-file approval',async t=>{
+  const {initial,pauses,fixScopes,execution,final,source,error}=await executeFixture(t,{web:true,verifyRepair:true,reviseFirst:true})
+  assert.equal(error,undefined,error)
+  const [pause]=pauses,[first,second]=pause.issueIds
+  assert.equal(pause.issueIds.length,2)
+  assertPreview(pause,initial.source,['export function a() { return 1 }','export function b() { return 4 }'])
+  const {revision}=pause
+  assert.equal(revision.status,'awaiting-approval')
+  assert.equal(revision.validated,false)
+  assert.equal(revision.source,initial.source)
+  assert.equal(revision.version,2)
+  assert.equal(revision.commentChangedToken,true)
+  assert.equal(revision.revisionChangedToken,true)
+  assert.deepEqual(revision.comments,[])
+  assert.equal(revision.history.length,1)
+  assert.equal(revision.history[0].version,1)
+  const comment={path:'a.js',side:'after',line:1,body:'Add a semicolon after the restored return value.'}
+  assert.deepEqual(revision.history[0].comments.map(({path,side,line,body})=>({path,side,line,body})),[comment])
+  assert.deepEqual(revision.rows,[
+    {kind:'removed',oldLine:1,newLine:null,text:'export function a() { return 2 }'},
+    {kind:'added',oldLine:null,newLine:1,text:'export function a() { return 1; }'},
+  ])
+  assert.deepEqual(fixScopes.map(scope=>scope.issueIds),[[first,second],[first]])
+  const [original,revisionScope]=fixScopes
+  assert.notEqual(revisionScope.sessionId,original.sessionId)
+  for(const scope of fixScopes){
+    const child=execution.runs.find(run=>run.sessionId===scope.sessionId)
+    assert.equal(child?.status,'completed')
+    assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_edit')))
+  }
+  assert.equal(revisionScope.captured,initial.source)
+  assert.deepEqual(revisionScope.comments,[{...comment,issueId:first,code:'export function a() { return 1 }'}])
+  assert.deepEqual(revisionScope.prior,[{issueId:first,version:1,path:'a.js',before:initial.source,after:initial.source.replace('return 2','return 1')}])
+  assert.equal(final.repair.rounds.length,1)
+  assert.equal(final.repair.verifiedConfirmed,2)
+  assert.deepEqual(final.repair.targetIds,[first,second])
+  assert.equal(source,'export function a() { return 1; }\nexport function b() { return 4 }\n')
+})
 
 test('each manual fix runs validation and waits for a new re-review task even with failures and new confirmed regressions',async t=>{
   const {pauses,fixScopes,result,headers,cycleExecutions,priorRepair,priorValidation,lastValidation,validationSeen,final,source,parent,error}=await executeFixture(t,{verifyRepair:true,loopScenario:true})

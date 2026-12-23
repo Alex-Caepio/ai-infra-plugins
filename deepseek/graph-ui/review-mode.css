@@ -161,6 +161,25 @@
 .review-node[data-preview=true] .review-line { cursor:text; }
 .review-node[data-preview=true] .review-line-pair > * { overflow-x:auto; }
 .review-node[data-preview=true] .review-trailing-space { background:color-mix(in srgb,currentColor 25%,transparent); }
+.review-add-comment {
+  order:-1; flex:0 0 17px; width:17px; height:17px; position:sticky; left:3px;
+  appearance:none; padding:0; border:1px solid var(--purple-line); border-radius:4px;
+  background:var(--paper); color:var(--review-purple); cursor:pointer; font:600 13px/1 system-ui;
+}
+.review-line:is(:hover,[data-commented]) .review-add-comment,.review-add-comment:focus-visible { background:var(--review-purple); color:var(--paper); }
+.review-line[data-commented] { box-shadow:inset 3px 0 var(--review-purple); }
+.review-comment-thread { position:sticky; left:0; font:12px/1.5 system-ui,sans-serif; }
+.review-line-comment,.review-comment-editor {
+  display:grid; gap:5px; padding:7px; margin:4px 8px; border:1px solid var(--purple-line); border-radius:6px;
+  background:var(--purple-soft); color:var(--ink); grid-template-columns:minmax(0,1fr);
+}
+.review-comment-body { overflow-wrap:anywhere; white-space:pre-wrap; }
+.review-line-comment strong { margin-inline-end:auto; font-size:11px; }
+.review-comment-editor textarea { width:100%; min-height:58px; resize:vertical; box-sizing:border-box; }
+.review-comment-history { max-height:220px; overflow:auto; }
+.review-feedback-version { display:grid; gap:4px; padding:7px 0 2px; }
+.review-feedback-version + .review-feedback-version { border-top:1px solid var(--line); margin-top:5px; }
+.review-feedback-version .review-comment-body { border-left:2px solid var(--purple-line); padding-left:7px; }
 .review-diff-key { display:flex; flex-wrap:wrap; gap:5px; align-items:center; padding:0 7px 7px; }
 .review-middle:has(.review-fix-preview:not([hidden])) :is(.review-node-name,.review-wires > path) { cursor:default; }
 .review-middle:has(.review-fix-preview:not([hidden])) .review-node-name { font-weight:600; }

@@ -65,16 +65,70 @@ function stageEdit(file,at,oldText,newText,issueIds) {
 
 const bounded=value=>value.isWellFormed()&&!value.includes('\0')&&Buffer.byteLength(value)<=maxFile
 
+// A revision is a complete replacement for one finding against the same
+// capture. Keep shared edits for their other owners, including new files.
+export function replaceFixProposal(changes,issueId,replacement) {
+  const files=new Map()
+  for(const {path,before,edits} of changes){
+    const remaining=[]
+    for(const edit of edits){
+      const issueIds=edit.issueIds.filter(id=>id!==issueId)
+      if(issueIds.length)remaining.push({...edit,issueIds})
+    }
+    files.set(path,{path,before,edits:remaining})
+  }
+  for(const {path,before,edits} of replacement){
+    const file=files.get(path)??{path,before,edits:[]}
+    if(file.before!==before)throw new Error('The revised proposal uses a different capture for '+path)
+    for(const edit of edits){
+      if(edit.issueIds.length!==1||edit.issueIds[0]!==issueId)throw new Error('A revision can only replace the requested issue.')
+      file.edits.push({...edit,issueIds:[issueId]})
+    }
+    // At a common start, insertions precede replacements. Identical edits
+    // belong to both proposals but must be applied only once.
+    file.edits.sort((a,b)=>a.start-b.start||a.end-b.end||(a.text<b.text?-1:a.text>b.text?1:0))
+    const merged=[]
+    for(const edit of file.edits){
+      const last=merged.at(-1)
+      if(last&&last.start===edit.start&&last.end===edit.end&&last.text===edit.text)last.issueIds.push(...edit.issueIds)
+      else merged.push(edit)
+    }
+    file.edits=merged
+    files.set(path,file)
+  }
+  return [...files.values()].filter(file=>file.edits.length)
+}
+
+// Sorted half-open ranges can touch. Two insertions at the same offset
+// (including competing versions of a new file) have no unambiguous order.
+const overlap=(left,right)=>right.start<left.end||left.start===left.end&&left.start===right.start&&right.start===right.end
+
+export function fixConflicts(changes) {
+  const conflicts=new Map()
+  function add(id,other){
+    if(!conflicts.has(id))conflicts.set(id,new Set())
+    conflicts.get(id).add(other)
+  }
+  for(const {edits} of changes)for(let i=0;i<edits.length;i++){
+    for(let j=i+1;j<edits.length&&overlap(edits[i],edits[j]);j++){
+      for(const a of edits[i].issueIds)for(const b of edits[j].issueIds){add(a,b);add(b,a)}
+    }
+  }
+  return conflicts
+}
+
 // Both the preview and the final write use this projection. An edit explicitly
 // shared by multiple findings contributes its bytes only once.
 export function selectFixChanges(changes,acceptedIds) {
   const selected=new Set(acceptedIds),result=[]
   for(const {path,before,edits} of changes){
     const source=before??'',issues=new Set()
-    let offset=0,after=''
+    let offset=0,after='',previous
     for(const edit of edits){
       const owners=edit.issueIds.filter(id=>selected.has(id))
       if(!owners.length)continue
+      if(previous&&overlap(previous,edit))throw new Error('The selected fixes conflict in '+path+'. Choose one or ask Fixer to revise it.')
+      previous=edit
       owners.forEach(id=>issues.add(id))
       after+=source.slice(offset,edit.start)+edit.text
       offset=edit.end
