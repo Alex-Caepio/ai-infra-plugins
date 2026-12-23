@@ -32,6 +32,7 @@ for(const web of [false,true])test(`automatic task review creates a fresh native
   const result=JSON.parse(await readFile(resultPath,'utf8'))
   assert.equal(result.error,undefined,result.error)
   const first=result.first.automation,second=result.second.automation
+  assert.equal(result.settings.autoFix,false);assert.equal(result.linked.autoFix,false)
   assert.notEqual(first.reviewSessionId,result.parent);assert.equal(result.header.id,first.reviewSessionId);assert.ok(!result.header.isSeeded);assert.equal(result.header.parentSession,undefined)
   assert.equal(result.linked.id,result.snapshotId);assert.equal(result.linked.previousId,result.snapshotId);assert.equal(first.sourceSessionId,result.parent)
   assert.ok(first.plan.plannedCalls<first.plan.allRoleCalls);assert.equal(result.execution.count,first.plan.plannedCalls)

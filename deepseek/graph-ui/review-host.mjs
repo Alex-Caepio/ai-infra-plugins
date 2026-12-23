@@ -127,7 +127,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
   const consensus=createReviewConsensus({nativeReview,launchReviewer,loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal)})
   const repair=createReviewRepair({binary,nativeReview,consensus,launchReviewer,
     loadEvidence:(project,db,review,path,signal)=>evidenceFor(project,db,review,fileOf(review,path),review.task?.prompt,signal),
-    saveSnapshot:remember,sourceDirectory:project=>sourcesFor(project),validateRepair:options=>validateRepair({ctx,...options}),captureValidationScenarios:(project,review,requirements,signal)=>captureRepairScenarios(project.root,review,requirements,signal),runReviewCycle:reviewTasks?runRepairReviewCycle:undefined,reviewPatch:async({project,sessionId,review,roles,signal,progress=()=>{}})=>{
+    saveSnapshot:remember,loadSnapshot,sourceDirectory:project=>sourcesFor(project),validateRepair:options=>validateRepair({ctx,...options}),captureValidationScenarios:(project,review,requirements,signal)=>captureRepairScenarios(project.root,review,requirements,signal),runReviewCycle:reviewTasks?runRepairReviewCycle:undefined,reviewPatch:async({project,sessionId,review,roles,signal,progress=()=>{}})=>{
       const db=await database(project.id),files=review.files.filter(file=>file.diffAvailable),evidenceCache=new Map()
       const plan=planReview(review,{requirements:'Independently review this applied repair for regressions and missing validation.',smart:true})
       const filesByPath=new Map(files.map(file=>[file.path,file]))
@@ -240,7 +240,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       coverage:review.coverage?.get(path)?coverageSummary(review.coverage.get(path),rows.filter(row=>row.kind==='added').map(row=>row.newLine)).changed:null}
   }
   function settings(db) {
-    return {autoFix:false,smartReview:true,useCache:true,...JSON.parse(db.prepare("SELECT value FROM review_settings WHERE key='automatic'").get()?.value ?? '{"capture":false,"models":false,"limit":3}'),separateTask:true}
+    return {smartReview:true,useCache:true,...JSON.parse(db.prepare("SELECT value FROM review_settings WHERE key='automatic'").get()?.value ?? '{"capture":false,"models":false,"limit":3}'),separateTask:true,autoFix:false}
   }
   function latestAutomation(db,reviewId){return JSON.parse(db.prepare('SELECT body FROM review_automation WHERE review=?').get(reviewId)?.body??'null')}
   function automationRecord(db,review,sessionId) {
@@ -264,7 +264,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     if(record.reviewSessionId&&record.reviewSessionId!==record.sourceSessionId)db.prepare('INSERT OR REPLACE INTO review_task_links VALUES(?,?)').run(record.reviewSessionId,record.reviewId)
   }
   function riskPlan(review){if(!riskPlans.has(review))riskPlans.set(review,planReview(review,{requirements:review.task?.prompt??''}));return riskPlans.get(review)}
-  function describe(review, db, sessionId) {
+  function describe(project, review, db, sessionId) {
     const projected=Map.groupBy(consensus.effective(db,review),finding=>finding.path)
     const risks=new Map(riskPlan(review).files.map(item=>[item.path,item]))
     const files = review.files.map(file => {
@@ -283,7 +283,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       findings: files.reduce((total, file) => total + file.findings, 0),
       newDependencies: [...review.index.edges.values()].filter(edge => edge.change === 'added').length,
     }
-    return { id: review.id, version: 1, automation:automationRecord(db,review,sessionId), consensus:consensus.summary(db,review), base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
+    return { id: review.id, version: 1, automation:automationRecord(db,review,sessionId), consensus:consensus.summary(db,review), repair:repair.view(db,project,review,sessionId), base: review.base, head: review.head, complete: review.complete, omitted: review.omitted,
       task: review.task, repairSource:review.repair, repairValidation:review.validation??null, step: review.step, batchCount: review.batchCount, cycles: review.cycles, requirements: review.requirements, evals: review.evals,
       exactTraces: review.exactTraces, pr: review.pr, metrics, files, automatic: settings(db),
       verdict: JSON.parse(db.prepare('SELECT body FROM approvals WHERE review=?').get(review.id)?.body ?? 'null'),
@@ -333,7 +333,18 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       for (const file of review.files) version.run(review.id, file.path, file.fingerprint, base, stamp)
       db.exec('COMMIT')
     } catch (error) { db.exec('ROLLBACK'); throw error }
-    return describe(review, db, sessionId)
+    return describe(project, review, db, sessionId)
+  }
+  async function loadSnapshot(project,db,id) {
+    if (!checkId(id)) throw new Error('Invalid review identity.')
+    const key=project.id+':'+id
+    if(sessions.has(key))return sessions.get(key)
+    const stored=db.prepare('SELECT data FROM review_snapshots WHERE id=?').get(id)
+    if(!stored)throw new Error('Saved review snapshot is unavailable. Compare the current source again.')
+    const data=JSON.parse((await decompress(stored.data,{maxOutputLength:144*1024*1024})).toString())
+    if(data.versions)data.versions={before:new Map(data.versions.before),after:new Map(data.versions.after)}
+    await remember(data,project,db,false)
+    return data
   }
   async function taskFragments(project, review, path, signal) {
     const fragments = []
@@ -354,7 +365,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (typeof input.capture !== 'boolean' || typeof input.models !== 'boolean' ||
           !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 10) throw new Error('Invalid automatic review settings.')
       const previous=settings(db)
-      const value = { capture: input.capture, models: input.capture && input.models, limit: input.limit,autoFix:input.capture&&input.models&&(input.autoFix??previous.autoFix)===true,
+      const value = { capture: input.capture, models: input.capture && input.models, limit: input.limit,autoFix:false,
         separateTask:true,smartReview:(input.smartReview??previous.smartReview)===true,useCache:(input.useCache??previous.useCache)===true }
       db.prepare("INSERT OR REPLACE INTO review_settings VALUES('automatic',?)").run(JSON.stringify(value))
       return value
@@ -363,16 +374,11 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       const row=db.prepare('SELECT review FROM review_task_links WHERE session=?').get(sessionId)??db.prepare('SELECT review FROM review_automation WHERE session=?').get(sessionId)
       if(!row)return null
       const live=sessions.get(project.id+':'+row.review)
-      return live?describe(live,db,sessionId):handle(project,sessionId,{action:'restore',id:row.review},signal)
+      return live?describe(project, live,db,sessionId):handle(project,sessionId,{action:'restore',id:row.review},signal)
     }
     if (input.action === 'history') return { history: db.prepare('SELECT r.id,r.created,r.summary, EXISTS(SELECT 1 FROM review_snapshots s WHERE s.id=r.id) AS saved FROM reviews r ORDER BY created DESC LIMIT 50').all().map(row => ({ id:row.id, created:row.created, saved:!!row.saved, ...JSON.parse(row.summary) })) }
     if (input.action === 'restore') {
-      if (!checkId(input.id)) throw new Error('Invalid review identity.')
-      const stored = db.prepare('SELECT data FROM review_snapshots WHERE id=?').get(input.id)
-      if (!stored) throw new Error('Saved review snapshot is unavailable.')
-      const data = JSON.parse((await decompress(stored.data, { maxOutputLength: 144 * 1024 * 1024 })).toString())
-      if (data.versions) data.versions = { before: new Map(data.versions.before), after: new Map(data.versions.after) }
-      return remember(data, project, db, false, sessionId)
+      return describe(project, await loadSnapshot(project,db,input.id),db,sessionId)
     }
     if (input.action === 'open') {
       if (input.task && input.step == null) {
@@ -409,7 +415,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     if (!checkId(input.id)) throw new Error('Invalid review identity.')
     const review = sessions.get(project.id + ':' + input.id)
     if (!review) throw new Error('Review snapshot expired. Reopen Review Mode.')
-    if (input.action === 'summary') return describe(review, db, sessionId)
+    if (input.action === 'summary') return describe(project, review, db, sessionId)
     const consensusKey=project.id+':'+review.id
     const standaloneConsensus=()=>{
       const job=jobs.get(consensusKey)
@@ -418,23 +424,32 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     if (input.action === 'review-report') {
       const automation=automationRecord(db,review,sessionId)
       const cycleReport=automation?.reviewSessionId===sessionId?automation.summary?.reportId:undefined
-      return {...consensus.getReport(db,review,input.reportId??cycleReport),automation,cycleReport:cycleReport??null,job:standaloneConsensus(),repair:repair.view(db,project,review,sessionId,true)}
+      const result=consensus.getReport(db,review,input.reportId??cycleReport)
+      const status=repair.view(db,project,review,sessionId,true)
+      if(result.report?.id===status.eligibleReportId&&result.report?.recommendation==='no-confirmed-findings'){
+        if(status.eligibleEarlier.length)result.report.recommendation='needs-changes'
+        else if(status.status==='needs-review')result.report.recommendation='needs-review'
+      }
+      return {...result,automation,cycleReport:cycleReport??null,job:standaloneConsensus(),repair:status}
     }
+    if(!internalRepair&&['start-consensus','start-reviewers','start-review-task','reviewers'].includes(input.action)&&repair.awaitingReview(db,review))
+      throw new Error('Review the applied repair in a new task before replacing this report.')
     if(input.action==='start-review-task'){
       if(!reviewTasks)throw new Error('Native separate review tasks are unavailable.')
       if(automated(db).has(review.id)||repair.isRunning(project)||[...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
         [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('Review is already running.')
-      const config={...settings(db),separateTask:true,models:true,autoFix:input.autoFix===true}
+      const config={...settings(db),separateTask:true,models:true}
       if(input.smartReview===false)config.smartReview=false
       return startPlannedTask({db,project,review,task:cycleSource(db,review,sessionId,input.requirements),config,signal})
     }
     if (input.action === 'repair-report') return repair.view(db,project,review,sessionId,true)
     if (input.action === 'cancel-repair') {repair.cancel(project,review,sessionId);return {status:'cancelling'}}
-    if (input.action === 'start-repair') {
+    if (input.action === 'start-repair'||input.action==='start-re-review') {
       if(automated(db).has(review.id)||[...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
         [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('Wait for the final Code Review before starting repairs.')
-      // A host-owned repair continues while the user views a native Trajectory.
-      void repair.start({db,project,review,sessionId,signal:new AbortController().signal}).catch(()=>{})
+      // Neither operation depends on keeping the initiating iframe open.
+      if(input.action==='start-re-review')await repair.reReview({db,project,review,sessionId,repairId:input.repairId,roundNumber:input.roundNumber})
+      else repair.start({db,project,review,sessionId,reportId:input.reportId,issueIds:input.issueIds})
       return repair.view(db,project,review,sessionId)
     }
     if (input.action === 'start-consensus'||input.action==='cancel-consensus') {
@@ -485,24 +500,24 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       const other = JSON.parse(db.prepare('SELECT body FROM measurements WHERE review=? AND side!=?').get(review.id, input.side)?.body ?? 'null')
       if (other && (other.route !== value.route || other.traceIds.some(id => value.traceIds.includes(id)))) throw new Error('The baseline and comparison must use distinct traces of the same request.')
       db.prepare('INSERT OR REPLACE INTO measurements VALUES(?,?,?)').run(review.id, input.side, JSON.stringify(value))
-      return describe(review, db, sessionId)
+      return describe(project, review, db, sessionId)
     }
     if (input.action === 'requirement') {
       const title = string(input.title, 400), path = string(input.path, 2048), status = input.status
       if (!title || !fileOf(review, path) || !['unknown', 'pass', 'fail'].includes(status)) throw new Error('Invalid requirement.')
       const id = digest([title, path])
       db.prepare('INSERT OR REPLACE INTO requirements VALUES(?,?,?)').run(review.id, id, JSON.stringify({ id, title, path, status, evidence: string(input.evidence, 1000) }))
-      return describe(review, db, sessionId)
+      return describe(project, review, db, sessionId)
     }
     if (input.action === 'verdict') {
       if (!['approved', 'needs-changes', 'unrated'].includes(input.verdict)) throw new Error('Invalid review verdict.')
       const value = { status: input.verdict, at: Date.now() }
       db.prepare('INSERT OR REPLACE INTO approvals VALUES(?,?)').run(review.id, JSON.stringify(value))
-      return describe(review, db, sessionId)
+      return describe(project, review, db, sessionId)
     }
     if (input.action === 'publish') {
       if (!review.pr || !['COMMENT', 'APPROVE', 'REQUEST_CHANGES'].includes(input.event)) throw new Error('Open a GitHub pull request first.')
-      const summary = describe(review, db, sessionId)
+      const summary = describe(project, review, db, sessionId)
       const comments = []
       if (input.includeFindings === true) for (const file of review.files) {
         const diff = review.contents[file.path]
@@ -588,7 +603,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     if (input.action === 'mark') {
       if (!decisions.includes(input.decision)) throw new Error('Invalid file decision.')
       db.prepare('INSERT OR REPLACE INTO decisions VALUES(?,?,?)').run(file.fingerprint, input.decision, Date.now())
-      return describe(review, db, sessionId)
+      return describe(project, review, db, sessionId)
     }
     if (input.action === 'note') {
       const finding = normalizeFinding(input, file, rows, 'human', true)
@@ -601,6 +616,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (!existing || !states.includes(input.state)) throw new Error('Invalid finding decision.')
       const report=consensus.latest(db,review)
       const group=report?.applied?report.groups.find(group=>group.primary===existing.id):null
+      if(group&&repair.awaitingReview(db,review))throw new Error('Review the applied repair before changing these findings.')
       const ids=new Set(group?.members??[existing.id]), save=db.prepare('UPDATE findings SET body=? WHERE id=?')
       db.exec('BEGIN IMMEDIATE')
       try {
@@ -626,13 +642,13 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
         const task=cycleSource(db,review,sessionId,input.requirements)
         const plan=planReview(review,{requirements:task.prompt,paths:[file.path]})
         plan.files[0].roles=roles;plan.plannedCalls=roles.length
-        const config={...settings(db),autoFix:input.autoFix===true,useCache:input.useCache!==false}
+        const config={...settings(db),useCache:input.useCache!==false}
         return bindCycleJob(job,{db,project,review,task,plan,execute:({sessionId,signal:control,progress})=>runPlannedReview({db,project,review,sessionId,task,config,plan,signal:control,progress})})
       }
       // The admitted job belongs to the Harness conversation, not the HTTP
       // request. Navigating to a reviewer's Trajectory must not cancel it.
       job.work=handle(project,sessionId,{...input,action:'reviewers',roles},job.controller.signal).then(result=>{
-        job.status=result.outcomes.some(run=>run.error)||['partial','error','stale'].includes(result.consensus?.status)||result.repair&&result.repair.status!=='completed'?'partial':'completed'
+        job.status=result.outcomes.some(run=>run.error)||['partial','error','stale'].includes(result.consensus?.status)?'partial':'completed'
       },error=>{
         job.status=job.controller.signal.aborted?'aborted':'error'
         job.error=string(error.message,400)
@@ -721,14 +737,9 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
         }))
       } finally { keys.forEach(key=>runningRoles(db).delete(key)) }
       signal.throwIfAborted()
-      let repaired
-      if (!deferConsensus) {
-        await consensus.run({db,project,review,sessionId,signal,evidenceCache})
-        if(input.autoFix===true&&!internalRepair&&repair.eligibility(db,review).eligible&&!repair.isRunning(project)&&
-          ![...runningRoles(db)].some(key=>key.startsWith(review.id+':'))) repaired=await repair.start({db,project,review,sessionId,signal,requirements:input.requirements})
-      }
+      if (!deferConsensus) await consensus.run({db,project,review,sessionId,signal,evidenceCache})
       signal.throwIfAborted()
-      return { ...details(db, file, review), outcomes, context:dependencyContext.stats,consensus:consensus.summary(db,review),...(repaired?{repair:repair.view(db,project,review,sessionId)}:{}) }
+      return { ...details(db, file, review), outcomes, context:dependencyContext.stats,consensus:consensus.summary(db,review) }
     }
     throw new Error('Unknown review action.')
   }
@@ -766,11 +777,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     progress({currentPath:null,reviewed,cacheHits,dependencyHits,methodHits,phase:'consensus'})
     if(!reviewed)return {status:'completed',reviewed,cacheHits,dependencyHits,methodHits,counts:null}
     const report=await consensus.run({db,project,review,sessionId,signal,evidenceCache})
-    let repairStatus
-    if(config.autoFix&&repair.eligibility(db,review).eligible&&!repair.isRunning(project)){
-      progress({phase:'repair'});repairStatus=(await repair.start({db,project,review,sessionId,signal,requirements:task.prompt})).status
-    }
-    return {status:report.status==='completed'&&(!repairStatus||repairStatus==='completed')?'completed':'partial',reviewed,cacheHits,dependencyHits,methodHits,reportId:report.id,counts:report.counts,repairStatus}
+    return {status:report.status==='completed'?'completed':'partial',reviewed,cacheHits,dependencyHits,methodHits,reportId:report.id,counts:report.counts}
   }
   function cycleSource(db,review,sessionId,requirements){
     const source=review.task?.session_id===sessionId?review.task:reviewTasks?.anchor(sessionId)
@@ -822,10 +829,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
   async function runRepairReviewCycle({db,project,review,repair:patch,sessionId,signal,execute,onUpdate}){
     const requirements='Verify the confirmed fixes and independently review the applied repair for regressions.'
     const task=cycleSource(db,review,sessionId,requirements),plan=planReview(patch,{requirements,smart:true})
-    const {record,completion}=await startCycle({db,project,review:patch,task,kind:'re-review',plan,rootReviewId:latestAutomation(db,review.id)?.rootReviewId??review.id,signal,executionSignal:signal,onUpdate,execute})
-    const outcome=await completion
-    if(!outcome.verificationResult||!outcome.regression)throw new Error(outcome.error??'The separate repair review did not finish.')
-    return {...outcome,reviewSessionId:record.reviewSessionId}
+    return startCycle({db,project,review:patch,task,kind:'re-review',plan,rootReviewId:latestAutomation(db,review.id)?.rootReviewId??review.id,signal,executionSignal:signal,onUpdate,execute})
   }
   async function finishTask(project, task, report, signal) {
     const key = taskKey(project, task.session_id, task.turn_number)

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
-import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath } from './review-snapshot.mjs'
+import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath, reviewSourceSide } from './review-snapshot.mjs'
 import { collectReviewContext,reachableReviewFiles } from './review-context.mjs'
 import { planReview } from './review-planner.mjs'
 import { digest } from './review-analysis.mjs'
@@ -34,7 +34,7 @@ function snapshotChanges(before,after,changes) {
   return unexpected
 }
 
-export function createReviewRepair({binary,nativeReview,consensus,launchReviewer,loadEvidence,saveSnapshot,reviewPatch,runReviewCycle,validateRepair,captureValidationScenarios,sourceDirectory}) {
+export function createReviewRepair({binary,nativeReview,consensus,launchReviewer,loadEvidence,saveSnapshot,loadSnapshot,reviewPatch,runReviewCycle,validateRepair,captureValidationScenarios,sourceDirectory}) {
   const active=new Map(),lifetime=new AbortController(),cache=new WeakMap()
   function records(db){if(!cache.has(db))cache.set(db,new Map());return cache.get(db)}
   function remember(db,id,record){const entries=records(db);entries.delete(id);entries.set(id,record);while(entries.size>8)entries.delete(entries.keys().next().value)}
@@ -46,7 +46,10 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     const stored=own??(review.repair?.repairId?db.prepare('SELECT body FROM review_repairs WHERE id=?').get(review.repair.repairId):null)
     const record=stored?JSON.parse(stored.body):null
     if(record?.status==='running') {
-      record.status='interrupted';record.error='Fix or verification was interrupted. Inspect the working tree and saved repair snapshot.'
+      const round=record.rounds?.at(-1)
+      record.status=record.manual&&round?.repairReviewId&&!round.regression?'awaiting-review':'interrupted'
+      if(round?.status==='running')round.status=record.status
+      record.error='Fix or verification was interrupted. Inspect the working tree and saved repair snapshot.'
       save(db,record)
     }
     remember(db,review.id,record);return record
@@ -57,13 +60,28 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     remember(db,record.reviewId,record)
     for(const round of record.rounds??[])if(round.repairReviewId&&records(db).has(round.repairReviewId))remember(db,round.repairReviewId,record)
   }
-  function eligibility(db,review) {
-    if(!review.versions?.after||review.head!=='work'||!review.workFingerprint)return {eligible:false,reason:'Repairs require a captured local working-tree comparison.'}
-    const report=consensus.latest(db,review),raw=consensus.raw(db,review)
-    const issues=finalIssues(report,raw)
-    if(!issues.length)return {eligible:false,reason:'There are no open confirmed findings in the current final report.'}
-    if(!nativeReview?.fix||!nativeReview?.assess)return {eligible:false,reason:'Native fix and verification agents are unavailable.'}
-    return {eligible:true,issues,report}
+  // The latest patch and the initial comparison share one list of open
+  // groups. Keep each group bound to the report that actually confirmed it.
+  function eligibility(db,review,record) {
+    if(!review.versions?.after||review.head!=='work'||!review.workFingerprint)return {reason:'Repairs require a captured local working-tree comparison.'}
+    if(!nativeReview?.fix||!nativeReview?.assess)return {reason:'Native fix and verification agents are unavailable.'}
+    const report=consensus.latest(db,review)
+    if(!report?.applied||!['completed','partial'].includes(report.status))return {reason:'Wait for the current final report.'}
+    const origins=new Map([[review.id,report.id]])
+    if(record?.manual)for(const issue of record.pendingIssues??[])if(issue.originReviewId!==review.id)origins.set(issue.originReviewId,issue.originReportId)
+    const sources=[]
+    for(const [id,reportId] of origins){
+      const source={id},latest=consensus.latest(db,source)
+      if(!latest?.applied||latest.id!==reportId)continue
+      const issues=finalIssues(latest,consensus.raw(db,source))
+      if(issues.length)sources.push({review:source,report:latest,issues})
+    }
+    const issues=sources.flatMap(source=>source.issues)
+    return {report,sources,issues,reason:issues.length?null:'There are no open confirmed findings in the current final report.'}
+  }
+  function briefIssue({id,finding,originReviewId,originReportId}){
+    const {path,side,line,title,severity,explanation}=finding
+    return {id,path,side,line,title,severity,explanation,originReviewId,originReportId}
   }
   function repairSummary(record,full){
     if(!record.rounds){const {issues,votes,...summary}=record;return full?record:summary}
@@ -72,31 +90,42 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     return {...details,...workflow,roundStatus, ...(full?{issues:issues??[],votes:votes??[]}:{}),rounds:rounds.map(round=>({number:round.number,sourceReviewId:round.sourceReviewId,repairReviewId:round.repairReviewId,fixerSessionId:round.fixerSessionId,reReviewTask:round.reReviewTask,status:round.status,attempted:round.issues.length,verified:round.verified??0,newConfirmed:round.newConfirmed??0,validation:round.validation?{status:round.validation.status,testStatus:round.validation.testStatus,tests:round.validation.tests.length,failed:round.validation.tests.filter(test=>test.status==='fail').length}:null,remaining:round.remainingAfter??round.issues.length,error:round.error??null}))}
   }
   function view(db,project,review,sessionId,full=false) {
-    const record=current(db,review),job=active.get(project.id),access=eligibility(db,review)
-    const canStart=!job&&access.eligible,canCancel=job?.reviewIds.has(review.id)&&job.sessions.has(sessionId)
-    if(!record)return {status:'idle',canStart,canCancel:false,eligibleCount:access.issues?.length??0,reason:access.reason??null}
-    return {...repairSummary(record,full),canStart,canCancel,eligibleCount:access.issues?.length??0,reason:access.reason??null}
+    const record=current(db,review),job=active.get(project.id),access=eligibility(db,review,record)
+    const waiting=record?.status==='awaiting-review'
+    const eligibleIds=[],eligibleEarlier=[]
+    for(const source of access.sources??[])for(const issue of source.issues){
+      if(source.review.id===review.id)eligibleIds.push(issue.id)
+      else eligibleEarlier.push(briefIssue({...issue,originReviewId:source.review.id,originReportId:source.report.id}))
+    }
+    const running=job?.reviewIds.has(review.id)
+    return {...(record?repairSummary(record,full):{}),status:running?'running':record?.status??'idle',
+      canStart:!job&&!waiting&&!access.reason,canCancel:!!running&&job.sessions.has(sessionId),
+      canReReview:!job&&waiting&&!!runReviewCycle,eligibleCount:eligibleIds.length+eligibleEarlier.length,eligibleIds,eligibleEarlier,
+      eligibleReportId:access.report?.id??null,reason:waiting?'Start a re-review of the applied repair first.':access.reason}
   }
   function launch(project,sessionId,review,role,signal) {
     return (childId,start)=>launchReviewer?launchReviewer({project,sessionId,review,role,childId,signal},start):start()
   }
-  async function verification({project,sessionId,review,repair,baseline,terminal,record,control,publish,roles,targetIssues}) {
+  async function verification({project,sessionId,repair,record,control,publish,roles,targetIssues}) {
     const selectedIds=new Set(targetIssues.map(issue=>issue.id))
     const paths=new Set(repair.files.map(file=>file.path))
     for(const issue of targetIssues){
       for(const finding of issue.members){paths.add(finding.path);for(const ref of finding.related??[])paths.add(ref.path)}
       for(const assessment of issue.assessments??[])for(const ref of assessment.references??[])paths.add(ref.path)
     }
+    // The user can wait or restart Harness between fixing and reviewing.
+    // Rehydrate sources by their recorded digest, never by an unchecked path.
+    const read=(side,path)=>reviewSourceSide(project.root,path,repair,side,control,sourceDirectory(project))
     const evidences=[]
     for(const path of paths) {
       control.throwIfAborted()
       if(!reviewPath(path))continue
-      const before=baseline.entries.get(path),after=terminal.entries.get(path)
+      const before=repair.versions.before.get(path),after=repair.versions.after.get(path)
       if(!before?.digest&&!after?.digest)continue
       const file=repair.files.find(file=>file.path===path)??{path,status:!before?'added':!after?'removed':'modified',symbols:[]}
-      const oldText=before?await capturedText(baseline,path,control):'',newText=after?await capturedText(terminal,path,control):''
+      const oldText=before?await read('before',path):'',newText=after?await read('after',path):''
       const diff=oldText!==null&&newText!==null?lineDiff(oldText,newText).rows:[]
-      const dependencyContext=await collectReviewContext(repair,file,diff,(side,sourcePath)=>capturedText(side==='before'?baseline:terminal,sourcePath,control),control)
+      const dependencyContext=await collectReviewContext(repair,file,diff,read,control)
       evidences.push({path,base:repair.base,head:repair.head,diff,symbols:file.symbols,dependencyContext})
     }
     const candidates=targetIssues.map(issue=>({...issue.finding,id:issue.id,role:'original',originalRole:issue.finding.role,members:issue.members,fixer:record.fixer.items.find(item=>item.id===issue.id)}))
@@ -118,7 +147,7 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
         ...(phase==='verification-lead'?record.votes.map(assessment=>({type:'peer-assessment',assessment})):[]),...evidenceRecords]
       try {
         const result=await nativeReview.assess({project,sessionId,role,phase,evidence,records,assignment:role,requiredIds:[...byId.keys()],signal:control,
-          launch:launch(project,sessionId,review,role,control),onProgress:update=>{Object.assign(run,update);publish()},
+          launch:launch(project,sessionId,repair,role,control),onProgress:update=>{Object.assign(run,update);publish()},
           onFinding(input,native) {
             control.throwIfAborted()
             const judgment=normalizeAssessment({...input,references:(Array.isArray(input?.references)?input.references:[]).filter(ref=>ref?.side==='after'),duplicates:[],contradicts:[]},role,byId,ranges,native)
@@ -148,7 +177,7 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     if(!issues.length)return 0
     const assessments=Map.groupBy(report.assessments??[],vote=>vote.findingId)
     if(!job.sources.has(review.id)){
-      const repairIds=new Map(consensus.raw(job.db,review).map(finding=>[finding.id,finding.repairId]))
+      const repairIds=new Map(report.candidates.map(finding=>[finding.id,finding.repairId]))
       job.sources.set(review.id,{review,report,repairIds})
     }
     let added=0
@@ -163,8 +192,8 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     record.pendingConfirmed=job.pending.size
     record.verifiedConfirmed=job.resolved.size
     record.totalConfirmed=job.pending.size+job.resolved.size
-    record.pendingIssues=[...job.pending.values()].map(({id,finding,originReviewId})=>({id,title:finding.title,path:finding.path,originReviewId}))
-    if(record.status==='running'&&round)record.phase=round.phase
+    record.pendingIssues=[...job.pending.values()].map(briefIssue)
+    if(record.status==='running'&&round?.status==='running')record.phase=round.phase
     save(job.db,record)
   }
   function assertCurrentReports(job) {
@@ -195,7 +224,7 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       }
     }
     for(const [originId,group] of origins){
-      const origin=job.sources.get(originId).review
+      const origin=await loadSnapshot(project,job.db,originId)
       const paths=new Set(group.flatMap(issue=>issue.members.map(finding=>finding.path)))
       for(const path of paths){
         const evidence=await loadEvidence(project,job.db,origin,path,control)
@@ -222,19 +251,19 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     await Promise.allSettled(captures.filter(Boolean).map(snapshot=>rm(snapshot.directory,{recursive:true,force:true})))
   }
   async function prepareRound({job,project,review,sessionId,control}) {
-    const {db,record}=job,issues=[...job.pending.values()]
+    const {db,record}=job,issues=job.selected.map(id=>job.pending.get(id))
     const round={number:record.rounds.length+1,sourceReviewId:review.id,fixerSessionId:sessionId,status:'running',phase:'preflight',issues,startedAt:Date.now(),applied:false,changes:[],verifiers:[],votes:[],outcomes:[]}
     record.rounds.push(round);job.reviewIds.add(review.id);job.sessions.add(sessionId)
     const update=()=>publish(job)
-    let baseline,terminal,preflight,retained=false
+    let baseline,terminal,preflight
     update()
     try {
       control.throwIfAborted();assertCurrentReports(job)
       baseline=await captureReviewWorkspace(project.root,control)
       if(baseline.fingerprint!==review.workFingerprint)throw new Error('The working tree changed since the final review. Compare and review the current source first.')
-      job.fingerprints.add(baseline.fingerprint)
+      round.beforeFingerprint=baseline.fingerprint
       const {evidenceRecords,allowed,contexts}=await fixerEvidence({job,project,review,baseline,issues,control})
-      const previousAttempts=record.rounds.slice(0,-1).flatMap(item=>(item.fixer?.items??[]).filter(finding=>job.pending.has(finding.id)).map(finding=>({type:'previous-repair-attempt',cycle:item.number,issueId:finding.id,fixer:finding,verification:item.outcomes.find(outcome=>outcome.id===finding.id),validation:item.validation?{fingerprint:item.validation.fingerprint,status:item.validation.status,testStatus:item.validation.testStatus}:null,changedPaths:item.changes.map(change=>change.path)})))
+      const previousAttempts=record.rounds.slice(0,-1).flatMap(item=>(item.fixer?.items??[]).filter(finding=>job.selected.includes(finding.id)).map(finding=>({type:'previous-repair-attempt',cycle:item.number,issueId:finding.id,fixer:finding,verification:item.outcomes.find(outcome=>outcome.id===finding.id),validation:item.validation?{fingerprint:item.validation.fingerprint,status:item.validation.status,testStatus:item.validation.testStatus}:null,changedPaths:item.changes.map(change=>change.path)})))
       round.phase='fixing';round.fixer={status:'starting',startedAt:Date.now()};update()
       const fixed=await nativeReview.fix({project,sessionId,signal:control,launch:launch(project,sessionId,review,'fixer',control),
         makeFixAssignment:(budget,onProgress)=>createFixAssignment({baseline,issues,records:[...previousAttempts,...evidenceRecords],allowedPaths:[...allowed],signal:control,budget,onProgress}),
@@ -269,8 +298,9 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
         patch.validationScenarios=job.originalReview.validationScenarios??[];patch.validationScenarioError=job.originalReview.validationScenarioError??null;patch.validationRunners=job.originalReview.validationRunners??[]
         update()
       }
+      job.reviewIds.add(patch.id)
       await saveSnapshot(patch,project,db)
-      job.reviewIds.add(patch.id);round.repairReviewId=patch.id;round.phase='verifying';update()
+      round.repairReviewId=patch.id
       const changedPaths=new Set(patch.files.map(file=>file.path))
       const targetIssues=issues.filter(issue=>{
         if(round.changes.some(change=>change.issueIds.includes(issue.id)))return true
@@ -288,16 +318,19 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       const previousRoles=[...new Set(issues.flatMap(issue=>job.sources.get(issue.originReviewId).report.coverage.roles))].filter(role=>Object.hasOwn(reviewers,role)),roles=previousRoles.filter(role=>needed.has(role))
       for(const role of previousRoles)if(roles.length<2&&!roles.includes(role))roles.push(role)
       for(const role of ['logic','tests'])if(roles.length<2&&!roles.includes(role))roles.push(role)
-      round.verificationScope={total:issues.length,selected:targetIssues.length,skipped:issues.length-targetIssues.length,roles,changedFiles:[...changedPaths]};update()
-      retained=true
-      return {round,review,patch,baseline,terminal,roles,targetIssues}
+      round.verificationScope={total:issues.length,selected:targetIssues.length,skipped:issues.length-targetIssues.length,roles,changedFiles:[...changedPaths]}
+      round.targetIds=targetIssues.map(issue=>issue.id)
+      round.status=record.status='awaiting-review'
+      round.phase='awaiting-review';round.remainingAfter=job.pending.size
+      round.fixedAt=Date.now()
     }catch(error){
       if(error.appliedPaths?.length){round.applied=true;record.applied=true;round.partialWrites=error.appliedPaths}
       round.status=control.aborted?'aborted':'error';round.error=message(error)
       if(['running','starting'].includes(round.fixer?.status))Object.assign(round.fixer,{status:round.status,error:round.error,endedAt:Date.now()})
       throw error
     }finally{
-      if(!retained){round.phase='finished';round.endedAt=Date.now();await releaseCaptures(baseline,terminal,preflight);update()}
+      if(round.status!=='awaiting-review'){round.phase='finished';round.endedAt=Date.now()}
+      await releaseCaptures(baseline,terminal,preflight);update()
     }
   }
   function resolveVerified(job,round) {
@@ -307,34 +340,37 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     job.db.exec('BEGIN IMMEDIATE')
     try{for(const finding of raw.filter(finding=>ids.has(finding.id)&&finding.state==='open'))updates.run(JSON.stringify({...finding,state:'resolved',updatedAt:Date.now(),repairId:job.record.id}),finding.id);job.db.exec('COMMIT')}
     catch(error){job.db.exec('ROLLBACK');throw error}
+    round.resolvedIds=[...verified]
     for(const id of verified){job.pending.delete(id);job.resolved.add(id)}
     return verified.size
   }
   async function checkRound({job,project,prepared,sessionId,control,progress}) {
-    const {record,db}=job,{round,review,patch,baseline,terminal,roles,targetIssues}=prepared
+    const {record,db}=job,{round,patch,roles,targetIssues}=prepared
     const update=()=>publish(job)
     let finalCapture
     try{
       progress({phase:'verification'})
-      const verificationResult=await verification({project,sessionId,review,repair:patch,baseline,terminal,record:round,control,publish:update,roles,targetIssues})
+      const verificationResult=await verification({project,sessionId,repair:patch,record:round,control,publish:update,roles,targetIssues})
       round.outcomes=verificationResult.outcomes;round.phase='regression-review';update()
       progress({phase:'regression-review'})
       round.regression=await reviewPatch({project,sessionId,review:patch,roles,signal:control,progress});update()
       finalCapture=await captureReviewWorkspace(project.root,control)
-      round.workspaceStable=finalCapture.fingerprint===terminal.fingerprint&&!round.externalChanges.length&&round.validation?.workspaceStable!==false
+      round.workspaceStable=finalCapture.fingerprint===patch.workFingerprint&&!round.externalChanges.length&&round.validation?.workspaceStable!==false
       let reportCurrent=true
       try{assertCurrentReports(job)}catch(error){reportCurrent=false;round.error=message(error)}
-      const repeated=job.fingerprints.has(terminal.fingerprint)
+      const repeated=record.rounds.some(item=>item.beforeFingerprint===patch.workFingerprint)
       // Returning to a state that already contained unresolved findings is
       // not proof of convergence, even when a reviewer changes its opinion.
       if(round.workspaceStable&&reportCurrent&&!verificationResult.partial&&!repeated)round.verified=resolveVerified(job,round)
-      if(repeated)round.outcomes=round.outcomes.map(outcome=>outcome.status==='verified-fixed'?{...outcome,status:'unverified',reason:'The repair returned to a previously reviewed workspace state.'}:outcome)
+      else {
+        const reason=repeated?'The repair returned to a previously reviewed workspace state.':
+          verificationResult.partial?'Verification was incomplete.':'The workspace or report changed.'
+        verificationResult.outcomes=round.outcomes=round.outcomes.map(outcome=>outcome.status==='verified-fixed'?{...outcome,status:'unverified',reason}:outcome)
+      }
       const patchReport=consensus.latest(db,patch)
       round.newConfirmed=registerIssues(job,patch,patchReport,finalIssues(patchReport,consensus.raw(db,patch)))
       round.remainingAfter=job.pending.size
       const complete=!verificationResult.partial&&round.regression.complete
-      job.fingerprints.add(terminal.fingerprint)
-      job.noProgress=round.remainingAfter<round.issues.length?0:job.noProgress+1
       if(!round.workspaceStable||!reportCurrent){record.status='needs-review';record.error=round.error??'The workspace changed during verification. Review the current source before applying more fixes.'}
       else if(!complete){record.status='needs-review';record.error='Verification or regression analysis was incomplete. The review cannot be marked clean.'}
       else if(!job.pending.size){
@@ -343,62 +379,105 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
         if(validationPending)record.error='All confirmed findings are verified fixed, but repair tests or evals failed or could not be verified.'
         else if(round.regression.openFindings)record.error='All confirmed findings are verified fixed. Other review findings still need assessment.'
       }
-      else if(repeated||job.noProgress>=3){record.status='needs-review';record.error=repeated?'The fixer returned to an already reviewed workspace state. Confirmed findings remain open.':'Three consecutive attempts did not reduce the confirmed finding backlog. Confirmed findings remain open.'}
+      else {
+        record.status='needs-review'
+        if(repeated)record.error='The fixer returned to an already reviewed workspace state. Confirmed findings remain open.'
+      }
       round.status=record.status==='completed'||complete&&round.workspaceStable&&reportCurrent?'completed':'needs-review'
       return {status:complete?'completed':'partial',verificationResult,regression:round.regression,reportId:round.regression.reportId,counts:round.regression.counts,remainingConfirmed:job.pending.size,verifiedConfirmed:job.resolved.size,validation:round.validation??null}
-    }finally{round.phase='finished';round.endedAt=Date.now();await releaseCaptures(finalCapture,baseline,terminal);update()}
+    }finally{round.phase='finished';round.endedAt=Date.now();await releaseCaptures(finalCapture);update()}
   }
-  async function execute({project,review,sessionId,signal,job}) {
-    const control=AbortSignal.any([signal,job.controller.signal,lifetime.signal]),record=job.record
-    let prepared,next
-    try {
-      if(captureValidationScenarios){const {definitions,error}=await captureValidationScenarios(project,review,job.requirements,control);job.originalReview={...review,validationScenarios:definitions,validationScenarioError:error}}
-      prepared=await prepareRound({job,project,review,sessionId,control})
-      while(prepared&&record.status==='running'){
-        const currentRound=prepared
-        next=null
-        async function verifyAndContinue({sessionId:reviewSessionId,signal:reviewControl,progress=()=>{}}){
-          try{
-            const result=await checkRound({job,project,prepared:currentRound,sessionId:reviewSessionId,control:reviewControl,progress})
-            // Prepare the next fix from the new cycle's live native session.
-            // Its independent re-review is scheduled only after this cycle returns.
-            if(record.status==='running'&&job.pending.size){
-              progress({phase:'next-fix',remainingConfirmed:job.pending.size})
-              next=await prepareRound({job,project,review:currentRound.patch,sessionId:reviewSessionId,control:reviewControl})
-            }
-            return result
-          }catch(error){if(reviewControl.aborted)job.controller.abort();throw error}
-        }
-        const checked=runReviewCycle?await runReviewCycle({db:job.db,project,review:currentRound.review,repair:currentRound.patch,sessionId:currentRound.round.fixerSessionId,signal:control,execute:verifyAndContinue,onUpdate:cycle=>{
-          currentRound.round.reReviewTask={cycleId:cycle.cycleId,cycleNumber:cycle.cycleNumber,reviewSessionId:cycle.reviewSessionId,status:cycle.status,error:cycle.error??null}
-          if(cycle.reviewSessionId)job.sessions.add(cycle.reviewSessionId)
-          publish(job)
-        }}):await verifyAndContinue({sessionId,signal:control})
-        if(checked.reviewSessionId&&currentRound.round.regression)currentRound.round.regression.reviewSessionId=checked.reviewSessionId
-        prepared=next;publish(job)
-      }
-    }catch(error){
-      record.status=control.aborted?'aborted':'error';record.error=message(error)
-      const latest=record.rounds.at(-1)
-      if(latest?.status==='running'){latest.status=record.status;latest.error=record.error;latest.phase='finished';latest.endedAt=Date.now()}
-    }finally{
-      await releaseCaptures(prepared?.baseline,prepared?.terminal,next?.baseline,next?.terminal)
-      record.phase='finished';record.endedAt=Date.now();publish(job)
-    }
-    return repairSummary(record,true)
+  function createJob(db,project,review,sessionId,record,sources) {
+    const reviewIds=new Set([review.id,record.reviewId,...record.rounds.map(round=>round.repairReviewId).filter(Boolean)])
+    const resolved=new Set(record.rounds.flatMap(round=>round.resolvedIds??[]))
+    for(const source of sources)for(const issue of source.issues)resolved.delete(issue.id)
+    const job={db,reviewIds,sessions:new Set([sessionId]),controller:new AbortController(),record,sources:new Map(),pending:new Map(),resolved}
+    for(const source of sources)registerIssues(job,source.review,source.report,source.issues)
+    record.status='running';delete record.error;delete record.endedAt
+    active.set(project.id,job)
+    return job
   }
-  function start({db,project,review,sessionId,signal,requirements}) {
+  function run(job,project,work) {
+    const control=AbortSignal.any([job.controller.signal,lifetime.signal]),{record}=job
+    job.work=work(control).catch(error=>{
+      const round=record.rounds.at(-1),retry=round?.status==='running'&&round.repairReviewId&&!round.regression
+      record.status=retry?'awaiting-review':control.aborted?'aborted':'error'
+      record.error=message(error)
+      if(round?.status==='running'){round.status=record.status;round.error=record.error;round.phase=retry?'awaiting-review':'finished'}
+    }).finally(()=>{
+      active.delete(project.id)
+      if(record.status!=='awaiting-review'){record.phase='finished';record.endedAt=Date.now()}
+      else record.phase='awaiting-review'
+      publish(job)
+    })
+  }
+  function start({db,project,review,sessionId,reportId,issueIds}) {
     if(active.has(project.id))throw new Error('A repair is already running in this project.')
-    const admission=eligibility(db,review)
-    if(!admission.eligible)throw new Error(admission.reason)
-    const record={id:randomUUID(),reviewId:review.id,reportId:admission.report.id,status:'running',phase:'preflight',startedAt:Date.now(),rounds:[],applied:false}
-    const job={db,originalReview:review,requirements,reviewId:review.id,reviewIds:new Set([review.id]),sessions:new Set([sessionId]),controller:new AbortController(),record,sources:new Map(),pending:new Map(),resolved:new Set(),fingerprints:new Set(),noProgress:0}
-    registerIssues(job,review,admission.report,admission.issues)
-    publish(job);active.set(project.id,job)
-    job.work=execute({project,review,sessionId,signal,job}).finally(()=>active.delete(project.id))
-    return job.work
+    const previous=current(db,review)
+    if(previous?.status==='awaiting-review')throw new Error('Start a re-review of the applied repair first.')
+    const admission=eligibility(db,review,previous)
+    if(admission.reason)throw new Error(admission.reason)
+    if(reportId!==admission.report.id)throw new Error('The final report changed. Select findings from the current report.')
+    const allowed=new Set(admission.issues.map(issue=>issue.id))
+    if(!Array.isArray(issueIds)||!issueIds.length||new Set(issueIds).size!==issueIds.length||issueIds.some(id=>!allowed.has(id)))
+      throw new Error('Select one or more distinct open confirmed findings from the current report.')
+    const record=previous?.manual?previous:{id:randomUUID(),manual:true,reviewId:review.id,reportId,startedAt:Date.now(),rounds:[],applied:false}
+    const job=createJob(db,project,review,sessionId,record,admission.sources)
+    job.selected=[...issueIds]
+    record.phase='preflight';publish(job)
+    run(job,project,async control=>{
+      const baseId=record.rounds.findLast(round=>round.repairReviewId)?.repairReviewId??record.reviewId
+      const base=await loadSnapshot(project,db,baseId)
+      const original=await loadSnapshot(project,db,record.reviewId)
+      job.originalReview=original
+      if(captureValidationScenarios){
+        const {definitions,error}=await captureValidationScenarios(project,base,original.task?.prompt,control)
+        job.originalReview={...original,validationScenarios:definitions,validationScenarioError:error}
+      }
+      await prepareRound({job,project,review:base,sessionId,control})
+    })
   }
-  return {eligibility,view,start,isRunning:project=>active.has(project.id),hasActiveSnapshot(projectId,reviewId){const job=active.get(projectId),round=job?.record.rounds.at(-1);return job?.reviewId===reviewId||round?.sourceReviewId===reviewId||round?.repairReviewId===reviewId},cancel(project,review,sessionId){
+  async function reReview({db,project,review,sessionId,repairId,roundNumber}) {
+    if(active.has(project.id))throw new Error('A repair is already running in this project.')
+    const record=current(db,review),round=record?.rounds?.at(-1)
+    if(!record?.manual||record.id!==repairId||record.status!=='awaiting-review'||!round?.repairReviewId||round.number!==roundNumber)
+      throw new Error('Select the latest applied repair awaiting review.')
+    if(!runReviewCycle)throw new Error('Native separate review tasks are unavailable.')
+    const sources=[]
+    for(const [id,pending] of Map.groupBy(record.pendingIssues,item=>item.originReviewId)){
+      const source={id},report=consensus.latest(db,source)
+      const issues=finalIssues(report,consensus.raw(db,source))
+      if(!report?.applied||pending.some(item=>item.originReportId!==report.id||!issues.some(issue=>issue.id===item.id)))
+        throw new Error('The confirmed findings changed. Review the current source again.')
+      sources.push({review:source,report,issues})
+    }
+    const job=createJob(db,project,review,sessionId,record,sources)
+    round.status='running';round.phase='verifying';round.verifiers=[];round.votes=[];round.outcomes=[]
+    delete round.error;delete round.reReviewTask
+    publish(job)
+    const scheduled=Promise.withResolvers()
+    run(job,project,async control=>{
+      const base=await loadSnapshot(project,db,round.sourceReviewId)
+      const patch=await loadSnapshot(project,db,round.repairReviewId)
+      control.throwIfAborted();assertCurrentReports(job)
+      const prepared={round,patch,roles:round.verificationScope.roles,targetIssues:round.issues.filter(issue=>round.targetIds.includes(issue.id))}
+      const cycle=await runReviewCycle({db,project,review:base,repair:patch,sessionId,signal:control,
+        execute:({sessionId,signal,progress})=>checkRound({job,project,prepared,sessionId,control:signal,progress}),
+        onUpdate:task=>{
+          round.reReviewTask={cycleId:task.cycleId,cycleNumber:task.cycleNumber,reviewSessionId:task.reviewSessionId,status:task.status,error:task.error??null}
+          if(task.reviewSessionId)job.sessions.add(task.reviewSessionId)
+          publish(job)
+        }})
+      if(cycle.record.reviewSessionId&&!['error','aborted'].includes(cycle.record.status))scheduled.resolve()
+      const outcome=await cycle.completion
+      if(!outcome.verificationResult||!outcome.regression)throw new Error(outcome.error??'The separate repair review did not finish.')
+      round.regression.reviewSessionId=cycle.record.reviewSessionId
+    })
+    await Promise.race([scheduled.promise,job.work])
+    if(!round.reReviewTask?.reviewSessionId||record.status==='awaiting-review')throw new Error(record.error??'Could not start the new review task.')
+  }
+  return {view,start,reReview,awaitingReview:(db,review)=>current(db,review)?.status==='awaiting-review',
+    isRunning:project=>active.has(project.id),hasActiveSnapshot(projectId,reviewId){return active.get(projectId)?.reviewIds.has(reviewId)},cancel(project,review,sessionId){
     const job=active.get(project.id)
     if(!job||!job.sessions.has(sessionId)||!job.reviewIds.has(review.id))throw new Error('No cancellable repair in this conversation.')
     job.controller.abort()

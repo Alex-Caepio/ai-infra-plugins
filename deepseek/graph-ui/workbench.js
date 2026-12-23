@@ -296,7 +296,7 @@ export function mountWorkbench() {
     })
     reviewButton.setAttribute('aria-pressed', 'false')
     mapBody.addEventListener('review-mode-closed', () => reviewButton.setAttribute('aria-pressed', 'false'))
-    document.querySelector('.standalone-toolbar')?.append(button('Code Review', () => {
+    function openStandaloneReview() {
       const win = dialog('Code Review')
       win.element.classList.add('review-standalone-dialog')
       const standalone = mountReviewMode({ container: win.body, get, request: graphRequest, sessionId, projectId,
@@ -307,7 +307,24 @@ export function mountWorkbench() {
       win.element.addEventListener('close', () => standalone.close(), { once: true })
       win.body.addEventListener('review-mode-closed', () => win.close(), { once: true })
       standalone.open()
-    }))
+    }
+    document.querySelector('.standalone-toolbar')?.append(button('Code Review', openStandaloneReview))
+    let reviewRequest
+    window.addEventListener('message', event => {
+      const message = event.data
+      if (event.origin !== location.origin || event.source !== window.parent || message?.kind !== 'ai-infra-graph-review-focus' ||
+          message.sessionId !== sessionId || message.projectId !== projectId || !Number.isSafeInteger(message.requestId)) return
+      window.parent.postMessage({ kind: 'ai-infra-graph-review-accepted', sessionId, requestId: message.requestId }, location.origin)
+      if (reviewRequest === message.requestId) return
+      reviewRequest = message.requestId
+      if (document.getElementById('graph-map')?.open) {
+        requestFlow.close()
+        reviewMode.close()
+        reviewMode.open()
+        reviewButton.setAttribute('aria-pressed', 'true')
+      } else if (!document.getElementById('graph-workbench-dialog')?.open) openStandaloneReview()
+    })
+    window.parent.postMessage({ kind: 'ai-infra-graph-review-ready', sessionId }, location.origin)
     requestFlowButton = button('Request Flow', () => requestFlow.active ? requestFlow.close() : openRequestFlow())
     requestFlowButton.setAttribute('aria-pressed', 'false')
     mapBody.addEventListener('request-flow-closed', () => requestFlowButton.setAttribute('aria-pressed', 'false'))
