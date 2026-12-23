@@ -432,8 +432,8 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       }
       return {...result,automation,cycleReport:cycleReport??null,job:standaloneConsensus(),repair:status}
     }
-    if(!internalRepair&&['start-consensus','start-reviewers','start-review-task','reviewers'].includes(input.action)&&repair.awaitingReview(db,review))
-      throw new Error('Review the applied repair in a new task before replacing this report.')
+    if(!internalRepair&&['start-consensus','start-reviewers','start-review-task','reviewers'].includes(input.action)&&repair.hasPendingRepair(db,review))
+      throw new Error('Decide pending proposals or review the applied repair before replacing this report.')
     if(input.action==='start-review-task'){
       if(!reviewTasks)throw new Error('Native separate review tasks are unavailable.')
       if(automated(db).has(review.id)||repair.isRunning(project)||[...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
@@ -443,12 +443,14 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       return startPlannedTask({db,project,review,task:cycleSource(db,review,sessionId,input.requirements),config,signal})
     }
     if (input.action === 'repair-report') return repair.view(db,project,review,sessionId,true)
+    if (input.action === 'repair-preview') return repair.preview({db,project,review,input})
     if (input.action === 'cancel-repair') {repair.cancel(project,review,sessionId);return {status:'cancelling'}}
-    if (input.action === 'start-repair'||input.action==='start-re-review') {
+    if (['start-repair','apply-repair','start-re-review'].includes(input.action)) {
       if(automated(db).has(review.id)||[...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
         [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('Wait for the final Code Review before starting repairs.')
-      // Neither operation depends on keeping the initiating iframe open.
+      // Background operations survive closing the initiating iframe.
       if(input.action==='start-re-review')await repair.reReview({db,project,review,sessionId,repairId:input.repairId,roundNumber:input.roundNumber})
+      else if(input.action==='apply-repair')repair.decide({db,project,review,sessionId,input})
       else repair.start({db,project,review,sessionId,reportId:input.reportId,issueIds:input.issueIds})
       return repair.view(db,project,review,sessionId)
     }
@@ -616,7 +618,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
       if (!existing || !states.includes(input.state)) throw new Error('Invalid finding decision.')
       const report=consensus.latest(db,review)
       const group=report?.applied?report.groups.find(group=>group.primary===existing.id):null
-      if(group&&repair.awaitingReview(db,review))throw new Error('Review the applied repair before changing these findings.')
+      if(group&&repair.hasPendingRepair(db,review))throw new Error('Decide pending proposals or review the applied repair before changing these findings.')
       const ids=new Set(group?.members??[existing.id]), save=db.prepare('UPDATE findings SET body=? WHERE id=?')
       db.exec('BEGIN IMMEDIATE')
       try {

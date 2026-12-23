@@ -8,7 +8,7 @@ import { createReviewTaskManager } from '../graph-ui/review-task.mjs'
 
 export const name='native-review-fixture'
 export const inject=['agents','subagents','agentPresets','llm','sessionQuery']
-export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario=false,web=false}) {
+export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario=false,web=false,rejectSecond=false}) {
   const project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
   const nativeReview=createNativeReviewers(ctx),reviewTasks=createReviewTaskManager(ctx), turnSeq=new Map(), steps=new Map(), responses=new Map(), fixStates=new Map(), toolsByChild={}, seenLive=[],validationSeen=[]
   const selective=verifyRepair&&!loopScenario,fixScopes=[],dependencySeen=new Set(),pauses=[]
@@ -39,8 +39,13 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
         if(state==='context') {
           if(index===0||response?.nextPage)call=['graph_fix_context',{page:response?.nextPage??1}]
           else {call=['graph_fix_read',{path:'a.js',offset:0}];fixStates.set(id,'read')}
-        }else if(state==='read'){call=['graph_fix_edit',{path:'a.js',oldText:loopScenario&&round===2?'return 3':'return 2',newText:loopScenario&&round===1?'return 3':'return 1',issueIds}];fixStates.set(id,'edited')}
-        else if(state==='edited'){call=['graph_fix_finish',{report:JSON.stringify({items:issueIds.map(id=>({id,status:'addressed',reason:'Restored return value.'})),summary:'Fixed confirmed return contract.'})}];fixStates.set(id,'finished')}
+        }else if(state==='read'){
+          call=['graph_fix_edit',{path:'a.js',oldText:loopScenario&&round===2?'return 3':'return 2',newText:loopScenario&&round===1?'return 3':'return 1',issueIds:rejectSecond?[issueIds[0]]:issueIds}]
+          fixStates.set(id,rejectSecond?'second':'edited')
+        }else if(state==='second'){
+          call=['graph_fix_edit',{path:'a.js',oldText:'return 5',newText:'return 4',issueIds:[issueIds[1]]}]
+          fixStates.set(id,'edited')
+        }else if(state==='edited'){call=['graph_fix_finish',{report:JSON.stringify({items:issueIds.map(id=>({id,status:'addressed',reason:'Restored return value.'})),summary:'Proposed return contract repair.'})}];fixStates.set(id,'finished')}
       } else if (!peer) {
         const data=await review.handle(project,parent,{action:'review-progress',id:regression?repair.repairReviewId:snapshot.id,path:'a.js'},new AbortController().signal)
         const role=data.contextRuns.find(run=>run.childSessionId===id)?.role
@@ -55,7 +60,7 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
         const data=verifying?null:await review.handle(project,parent,{action:'review-report',id:reviewingPatch?repair.repairReviewId:snapshot.id},new AbortController().signal)
         const role=verifying?repair.verifiers.find(run=>run.childSessionId===id).role:data.report.runs.find(run=>run.childSessionId===id)?.role
         const response=responses.get(id)
-        const candidates=verifying?repair.issues.map(issue=>({...issue.finding,id:issue.id,role:'original'})):data.report.candidates
+        const candidates=verifying?repair.issues.filter(issue=>repair.targetIds.includes(issue.id)).map(issue=>({...issue.finding,id:issue.id,role:'original'})):data.report.candidates
         const votes=candidates.filter(finding=>finding.role!==role).map(finding=>({findingId:finding.id,verdict:verifying?(loopScenario&&round===1?'confirm':'reject'):!reviewingPatch&&finding.role==='contracts'?'reject':'confirm',reason:verifying?(loopScenario&&round===1?'The initial issue is still present in return 3.':'The applied source now returns 1.'):'Confirmed the changed behavior against captured source.',references:[{path:'a.js',side:'after',line:finding.line}],
           duplicates:selective||verifying||!reviewingPatch&&finding.role==='contracts'?[]:candidates.filter(other=>other.id!==finding.id&&(reviewingPatch||other.role!=='contracts')).map(other=>other.id),
           contradicts:verifying||reviewingPatch?[]:candidates.filter(other=>other.id!==finding.id&&(finding.role==='contracts')!==(other.role==='contracts')).map(other=>other.id)}))
@@ -102,12 +107,24 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
     throw new Error('Manual repair action timed out.')
   }
   async function fixThenReReview(source,issueIds,signal){
-    const request=new AbortController()
-    await review.handle(project,actor,{action:'start-repair',id:source.report.reviewId,reportId:source.report.id,issueIds},request.signal)
+    const request=new AbortController(),id=source.report.reviewId
+    await review.handle(project,actor,{action:'start-repair',id,reportId:source.report.id,issueIds},request.signal)
     request.abort()
+    const {repair:draft}=await waitForRepair(signal)
+    if(draft.status!=='awaiting-approval')throw new Error('Expected to wait for approval: '+JSON.stringify(draft))
+    const round={id,repairId:draft.id,roundNumber:draft.number}
+    const proposals=[],decisions=[]
+    for(const proposal of draft.proposals){
+      const {issueId,token,files}=await review.handle(project,actor,{action:'repair-preview',...round,issueId:proposal.id},signal)
+      proposals.push({issueId,sharedWith:proposal.sharedWith,files:files.map(({path,status,diff})=>({path,status,rows:diff.rows.filter(row=>row.kind!=='context')}))})
+      decisions.push(rejectSecond&&issueId===issueIds[1]?{id:issueId,decision:'reject'}:{id:issueId,decision:'accept',token})
+    }
+    const preview={canDecide:draft.canDecide,canReReview:draft.canReReview,changes:draft.changes.length,validated:!!draft.validation,
+      source:await readFile(join(root,'a.js'),'utf8'),proposals}
+    await review.handle(project,actor,{action:'apply-repair',...round,decisions},signal)
     const {repair,report,automation}=await waitForRepair(signal)
     if(repair.status!=='awaiting-review')throw new Error('Expected to wait for re-review: '+JSON.stringify(repair))
-    const pause={status:repair.status,canReReview:repair.canReReview,issueIds,validation:repair.validation.testStatus,cycles:automation.cycles.length,
+    const pause={preview,status:repair.status,canReReview:repair.canReReview,issueIds,validation:repair.validation.testStatus,cycles:automation.cycles.length,
       patchId:repair.repairReviewId,verifiers:repair.verifiers.length,reReviewTask:repair.reReviewTask,open:report.groups.filter(group=>group.state==='open').length}
     pauses.push(pause)
     const started=await review.handle(project,actor,{action:'start-re-review',id:source.report.reviewId,repairId:repair.id,roundNumber:repair.number},signal)
@@ -135,7 +152,8 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
       if(verifyRepair){
         if(initial.status!=='idle')throw new Error('Legacy autoFix unexpectedly launched a repair.')
         const selected=result.findings.find(finding=>finding.line===1).consensus.id
-        final=await fixThenReReview(final,[selected],signal)
+        const chosen=rejectSecond?[selected,result.findings.find(finding=>finding.line===2).consensus.id]:[selected]
+        final=await fixThenReReview(final,chosen,signal)
         if(loopScenario){
           const next=await review.handle(project,parent,{action:'review-report',id:final.repair.repairReviewId},signal)
           final=await fixThenReReview(next,[...next.repair.eligibleEarlier.map(issue=>issue.id),...next.repair.eligibleIds],signal)

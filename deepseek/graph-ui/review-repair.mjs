@@ -22,6 +22,71 @@ export async function capturedText(snapshot,path,signal) {
   try {return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)} catch {return null}
 }
 
+// Exact matches often contain unchanged context from another proposal. Trim
+// it before assigning ownership, keeping both halves of a surrogate together.
+function replacement(at,before,after,issueIds) {
+  let left=0,right=0
+  const limit=Math.min(before.length,after.length)
+  while(left<limit&&before[left]===after[left])left++
+  if(left&&/[\uD800-\uDBFF]/.test(before[left-1]))left--
+  while(right<limit-left&&before.at(-1-right)===after.at(-1-right))right++
+  if(right&&/[\uDC00-\uDFFF]/.test(before.at(-right)))right--
+  return {start:at+left,end:at+before.length-right,text:after.slice(left,after.length-right),issueIds}
+}
+
+// Edits enter in staged coordinates. Translate them back to the original
+// capture so any subset can be composed without replaying rejected changes.
+function stageEdit(file,at,oldText,newText,issueIds) {
+  const next=replacement(at,oldText,newText,issueIds),edits=[]
+  let index=0
+  for(const edit of file.edits){
+    const stagedEnd=edit.start+edit.text.length
+    const same=edit.issueIds.length===issueIds.length&&edit.issueIds.every(id=>issueIds.includes(id))
+    // An insertion exactly on a draft boundary has ambiguous ownership.
+    const adjacent=same||next.start===next.end
+    if(stagedEnd<next.start||!adjacent&&stagedEnd===next.start){
+      next.start+=edit.end-stagedEnd;next.end+=edit.end-stagedEnd
+      edits.push(edit)
+    }else if(edit.start>next.end||!adjacent&&edit.start===next.end)break
+    else {
+      if(!same)throw new Error('This change overlaps another proposal. Keep edits independent or revise the shared edit with the same issue IDs.')
+      // Compose two revisions of the same proposal, preserving the portions
+      // of the previous replacement outside this exact match.
+      next.text=edit.text.slice(0,Math.max(0,next.start-edit.start))+next.text+edit.text.slice(Math.max(0,next.end-edit.start))
+      next.start=Math.min(edit.start,next.start)
+      next.end=edit.end+Math.max(0,next.end-stagedEnd)
+    }
+    index++
+  }
+  const original=(file.before??'').slice(next.start,next.end)
+  if(original!==next.text)edits.push(replacement(next.start,original,next.text,issueIds))
+  return edits.concat(file.edits.slice(index))
+}
+
+const bounded=value=>value.isWellFormed()&&!value.includes('\0')&&Buffer.byteLength(value)<=maxFile
+
+// Both the preview and the final write use this projection. An edit explicitly
+// shared by multiple findings contributes its bytes only once.
+export function selectFixChanges(changes,acceptedIds) {
+  const selected=new Set(acceptedIds),result=[]
+  for(const {path,before,edits} of changes){
+    const source=before??'',issues=new Set()
+    let offset=0,after=''
+    for(const edit of edits){
+      const owners=edit.issueIds.filter(id=>selected.has(id))
+      if(!owners.length)continue
+      owners.forEach(id=>issues.add(id))
+      after+=source.slice(offset,edit.start)+edit.text
+      offset=edit.end
+    }
+    if(!issues.size)continue
+    after+=source.slice(offset)
+    if(!bounded(after))throw new Error('The selected proposals exceed the text limit for '+path)
+    if(after!==before)result.push({path,before,after,issues:[...issues]})
+  }
+  return result
+}
+
 // Edits are proposals against an immutable capture. The model has no direct
 // filesystem tool and cannot write into the user's checkout while reasoning.
 export function createFixAssignment({baseline,issues,records,allowedPaths,signal,budget=12000,onProgress=()=>{}}) {
@@ -48,7 +113,7 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
     if (!files.has(path)) {
       const before=await capturedText(baseline,path,signal)
       if (before===null) throw new Error('The captured file is unavailable as editable text.')
-      files.set(path,{path,before,after:before,issues:new Set()})
+      if(!files.has(path))files.set(path,{path,before,after:before,edits:[]})
     }
     const file=files.get(path)
     if (!Number.isSafeInteger(offset)||offset<0||offset>file.after.length)throw new Error('Invalid source offset.')
@@ -63,20 +128,23 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
     assertActive()
     const linked=issueList(issueIds),file=files.get(path)
     if (!file)throw new Error('Read the captured file before editing it.')
-    if(typeof oldText!=='string'||(!oldText&&file.after!=='')||typeof newText!=='string'||oldText===newText)throw new Error('Provide different exact old and new source text.')
+    if(typeof oldText!=='string'||!oldText.isWellFormed()||(!oldText&&file.after!=='')||typeof newText!=='string'||oldText===newText)throw new Error('Provide different exact old and new source text.')
     const at=file.after.indexOf(oldText)
     if(at<0||oldText&&file.after.indexOf(oldText,at+1)>=0)throw new Error('The exact old text must occur once in the current staged source. Read it again.')
     const after=file.after.slice(0,at)+newText+file.after.slice(at+oldText.length)
-    if(after.includes('\0')||Buffer.byteLength(after)>maxFile)throw new Error('The replacement is not bounded text.')
-    file.after=after;linked.forEach(id=>file.issues.add(id));progress(callId)
+    if(!bounded(after))throw new Error('The replacement is not bounded UTF-8 text.')
+    file.edits=stageEdit(file,at,oldText,newText,linked)
+    file.after=after
+    if(file.before===null&&!after)files.delete(path)
+    progress(callId)
     return {accepted:true,path,digest:contentDigest(after),issueIds:linked}
   }
   function create({path,source,issueIds},callId) {
     assertActive()
     const linked=issueList(issueIds)
     if(!reviewPath(path)||baseline.entries.has(path)||files.has(path)||!dirs.has(dirname(path)))throw new Error('Choose a new file within a captured dependency directory.')
-    if(typeof source!=='string'||!source||source.includes('\0')||Buffer.byteLength(source)>maxFile)throw new Error('Provide nonempty bounded source text.')
-    files.set(path,{path,before:null,after:source,issues:new Set(linked)});progress(callId)
+    if(typeof source!=='string'||!source||!bounded(source))throw new Error('Provide nonempty bounded UTF-8 source text.')
+    files.set(path,{path,before:null,after:source,edits:[{start:0,end:0,text:source,issueIds:linked}]});progress(callId)
     return {accepted:true,path,digest:contentDigest(source),issueIds:linked}
   }
   function finish(input,callId) {
@@ -89,15 +157,19 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
       outcomes.set(item.id,{id:item.id,status:item.status,reason:text(item.reason,1800)})
     }
     const changes=[...files.values()].filter(file=>file.before!==file.after)
-    for(const file of changes) if(![...file.issues].some(id=>outcomes.get(id).status==='addressed'))
-      throw new Error('Every proposed changed file must address a confirmed issue. Revert unfinished proposals.')
-    for(const outcome of outcomes.values()) if(outcome.status==='addressed'&&!changes.some(file=>file.issues.has(outcome.id)))
-      throw new Error('An addressed issue must have a net source change.')
+    for(const outcome of outcomes.values()) {
+      const owned=changes.some(file=>file.edits.some(edit=>edit.issueIds.includes(outcome.id)))
+      if(outcome.status==='unresolved'&&owned)throw new Error('Revert unfinished proposals before marking an issue unresolved.')
+      if(outcome.status==='addressed'&&!owned)throw new Error('An addressed issue must have a net source change.')
+    }
+    const projected=selectFixChanges(changes,ids)
+    if(changes.some((file,i)=>file.path!==projected[i]?.path||file.after!==projected[i].after))
+      throw new Error('The individual proposals do not reproduce the staged source. Review each edit before finishing.')
     result={complete:true,items:[...outcomes.values()],summary:text(input.summary,3000),callId}
     progress(callId)
     return {complete:true,changedFiles:changes.map(file=>file.path),items:result.items}
   }
-  return {context,read,edit,create,finish,result:()=>result??{complete:false},changes:()=>result?[...files.values()].filter(file=>file.before!==file.after).map(file=>({...file,issues:[...file.issues]})):[]}
+  return {context,read,edit,create,finish,result:()=>result??{complete:false},changes:()=>result?[...files.values()].filter(file=>file.before!==file.after).map(file=>({...file,issues:[...new Set(file.edits.flatMap(edit=>edit.issueIds))]})):[]}
 }
 
 async function currentFile(root,path) {

@@ -143,6 +143,28 @@
 .graph-review-mode .button.review-fix-action:enabled { color:var(--purple); background:var(--purple-soft); border-color:var(--purple-line); font-weight:600; }
 .graph-review-mode .button.review-fix-action:enabled:hover { border-color:var(--purple); }
 
+.review-fix-preview { display:flex; flex-wrap:wrap; align-items:center; gap:5px; width:100%; min-width:0; }
+.review-preview-title { flex:1 1 160px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.graph-review-mode .review-fix-preview select { max-width:min(100%,240px); }
+.graph-review-mode .review-fix-preview .review-accept:enabled { color:var(--review-green); }
+.graph-review-mode .review-fix-preview .review-reject:enabled { color:var(--review-red); }
+.graph-review-mode .review-fix-preview [aria-pressed=true] { border-color:currentColor; font-weight:650; background:color-mix(in srgb,currentColor 12%,var(--paper)); }
+.graph-review-mode .review-fix-preview [aria-pressed=true]::before { content:'✓ '; }
+.review-fix-decisions { display:grid; gap:7px; min-width:0; }
+.review-proposal { appearance:none; padding:8px; border:1px solid var(--line); background:var(--paper); border-radius:6px; color:var(--ink); text-align:left; font:inherit; display:grid; gap:5px; min-width:0; overflow-wrap:anywhere; cursor:pointer; }
+.review-proposal:hover { border-color:var(--purple-line); }
+.review-proposal[aria-pressed=true] { background:var(--purple-soft); border-color:var(--purple); }
+.review-proposal .review-actions strong { flex:1 1 120px; min-width:0; }
+.review-shared-edit { color:var(--review-amber); }
+.graph-review-mode .review-column:has(.review-node[data-preview=true]) { width:clamp(320px,40vw,680px); }
+.review-node[data-preview=true] { border-top-color:var(--purple); }
+.review-node[data-preview=true] .review-line { cursor:text; }
+.review-node[data-preview=true] .review-line-pair > * { overflow-x:auto; }
+.review-node[data-preview=true] .review-trailing-space { background:color-mix(in srgb,currentColor 25%,transparent); }
+.review-diff-key { display:flex; flex-wrap:wrap; gap:5px; align-items:center; padding:0 7px 7px; }
+.review-middle:has(.review-fix-preview:not([hidden])) :is(.review-node-name,.review-wires > path) { cursor:default; }
+.review-middle:has(.review-fix-preview:not([hidden])) .review-node-name { font-weight:600; }
+
 .review-repair-panel { display:grid; gap:7px; padding:8px; border:1px solid var(--line); border-left:3px solid var(--review-green); border-radius:6px; overflow-wrap:anywhere; }
 .review-repair-panel .review-context-run { margin:2px 0; }
 
