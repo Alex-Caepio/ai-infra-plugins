@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { createFixAssignment,applyFixChanges,contentDigest } from '../graph-ui/review-repair.mjs'
 import { captureReviewWorkspace } from '../graph-ui/review-snapshot.mjs'
 import { createCodeReview } from '../graph-ui/review-host.mjs'
@@ -423,10 +424,17 @@ async function revisionFixture(t) {
     })
     await assignment.read('a.js')
     assignment.edit({path:'a.js',oldText:'return 2',newText:behavior==='revise'?'return 1;':'return (1);',issueIds:[issueId]})
-    assignment.finish({items:[{id:issueId,status:'addressed',reason:'Revised the proposed return.'}],summary:'Updated after feedback.'})
+    const hunks=[]
+    for(let page=1;page;){const data=assignment.diff(page);hunks.push(...data.records.filter(item=>item.type==='fix-hunk'));page=data.nextPage}
+    const responses=records.filter(record=>record.type==='fix-comment').map(comment=>{
+      if(comment.side==='before')return {commentId:comment.id,status:'unresolved',reason:'No change to the original signature.',hunkIds:[]}
+      return {commentId:comment.id,status:'addressed',reason:'Updated '+comment.path,hunkIds:hunks.filter(item=>item.path===comment.path).map(item=>item.id)}
+    })
+    assignment.finish({items:[{id:issueId,status:'addressed',reason:'Revised the proposed return.'}],responses,summary:'Updated after feedback.'})
     return {...assignment.result(),changes:assignment.changes(),childSessionId:'revision-child'}
   }
-  return {root,ready,issueId,query,received,behavior:value=>{behavior=value},read:()=>preview(query,ready,issueId),
+  return {root,ready,issueId,query,received,dbPath:join(directory,'state',project.id+'.sqlite'),behavior:value=>{behavior=value},read:()=>preview(query,ready,issueId),
+    compare:(fromVersion,toVersion,extra)=>query('repair-compare',{...round,issueId,fromVersion,toVersion,...extra}),
     comment:(data,input)=>request('repair-comment',data,input),revise:data=>request('revise-repair',data),
     restart:async()=>{await service.dispose();service=make();await query('restore')},
     apply:data=>query('apply-repair',{...round,decisions:[{id:issueId,decision:'accept',token:data.token}]})}
@@ -435,6 +443,7 @@ async function revisionFixture(t) {
 test('line comments persist against an exact fix version and revised previews require fresh approval',async t=>{
   const f=await revisionFixture(t),first=await f.read()
   assert.equal(first.version,1);assert.deepEqual(first.comments,[])
+  assert.deepEqual(first.versions,[1])
   const added=await f.comment(first,{path:'a.js',line:1,side:'after',body:' Please add a semicolon. ',code:'ignored'})
   const edited=await f.comment(added,{commentId:added.comments[0].id,body:'Add a semicolon.'})
   const removed=await f.comment(edited,{path:'a.js',line:1,side:'before',body:'Keep the function name.'})
@@ -463,6 +472,25 @@ test('line comments persist against an exact fix version and revised previews re
   const second=await f.read()
   assert.notEqual(second.token,saved.token);assert.equal(second.version,2);assert.deepEqual(second.comments,[])
   assert.deepEqual(second.history[0].comments,saved.comments)
+  assert.deepEqual(second.versions,[1,2])
+  assert.equal(second.history[0].available,true)
+  assert.equal('files' in second.history[0],false)
+  const pair=await f.compare(1,2)
+  const source=pair.files.find(file=>file.path==='a.js'),helper=pair.files.find(file=>file.path==='helper.js')
+  assert.equal(helper.status,'removed')
+  assert.deepEqual(source.diff.rows.map(row=>row.text),['export function a(){return 1}','export function a(){return 1;}'])
+  const [semicolon,signature,deletion]=pair.history[0].responses
+  assert.equal(semicolon.commentId,saved.comments[0].id)
+  assert.equal(semicolon.code,'export function a(){return 1}')
+  assert.deepEqual(semicolon.hunkIds,[source.hunks[0].id])
+  assert.ok(source.diff.rows.every(row=>row.hunkId===semicolon.hunkIds[0]))
+  assert.equal(signature.status,'unresolved');assert.deepEqual(signature.hunkIds,[])
+  assert.equal(signature.code,'export function a(){return 2}')
+  assert.deepEqual(deletion.hunkIds,[helper.hunks[0].id])
+  assert.equal('token' in pair,false)
+  for(const [a,b] of [[0,2],[1,1],[2,1],['1',2],[1,3]])await assert.rejects(f.compare(a,b),/version/i)
+  for(const extra of [{issueId:'wrong'},{repairId:'wrong'},{roundNumber:17}])
+    await assert.rejects(f.compare(1,2,extra),/proposal|repair|version/i)
   assert.equal(second.files.length,1);assert.equal(second.files[0].diff.rows.at(-1).text,'export function a(){return 1;}')
   await assert.rejects(f.apply(saved),/preview/i)
   await assert.rejects(f.revise(saved),/preview/i)
@@ -471,11 +499,49 @@ test('line comments persist against an exact fix version and revised previews re
   await settle(f.query)
   const third=await f.read()
   assert.equal(third.version,3);assert.equal(third.history.length,2)
+  assert.deepEqual(third.versions,[1,2,3])
+  assert.deepEqual((await f.compare(1,2)).files,pair.files)
+  const combined=await f.compare(1,3)
+  assert.deepEqual(combined.files.find(file=>file.path==='a.js').diff.rows.map(row=>row.text),['export function a(){return 1}','export function a(){return (1);}'])
+  assert.equal((await f.compare(2,3)).files.length,1)
   assert.equal(await readFile(join(f.root,'a.js'),'utf8'),'export function a(){return 2}\n')
   await f.apply(third)
-  assert.equal((await settle(f.query)).status,'awaiting-review')
+  const applied=await settle(f.query)
+  assert.equal(applied.status,'awaiting-review')
+  assert.deepEqual(applied.rounds[0].comparisons[0].versions,[1,2,3])
+  assert.ok(!JSON.stringify(applied).includes('Add a semicolon.'))
   assert.equal(await readFile(join(f.root,'a.js'),'utf8'),'export function a(){return (1);}\n')
   await assert.rejects(readFile(join(f.root,'helper.js')),{code:'ENOENT'})
+  await f.restart()
+  await writeFile(join(f.root,'a.js'),'// Later edit\n')
+  assert.deepEqual(await f.compare(1,3),combined)
+  await assert.rejects(f.read(),/preview/i)
+})
+
+test('discarded revision history cannot reopen a rejected proposal',async t=>{
+  const f=await revisionFixture(t)
+  await f.revise(await f.comment(await f.read(),{path:'a.js',side:'after',line:1,body:'Add a semicolon.'}))
+  const ready=await settle(f.query)
+  assert.ok((await f.compare(1,2)).files.length)
+  const discarded=await approve(f.query,ready,()=>false)
+  assert.equal(discarded.status,'discarded')
+  await f.restart()
+  await assert.rejects(f.compare(1,2),/proposal|version/i)
+})
+
+test('a stale workspace prevents archiving a revision which was never applied',async t=>{
+  const f=await revisionFixture(t)
+  await f.revise(await f.comment(await f.read(),{path:'a.js',side:'after',line:1,body:'Add a semicolon.'}))
+  await settle(f.query)
+  const revised=await f.read()
+  await writeFile(join(f.root,'a.js'),'// New changes\n')
+  await f.apply(revised)
+  const failed=await settle(f.query)
+  assert.match(failed.error,/working tree changed/i)
+  assert.equal(failed.rounds[0].comparisons,undefined)
+  const db=new DatabaseSync(f.dbPath,{readOnly:true})
+  try{assert.equal(db.prepare('SELECT count(*) AS n FROM review_fix_versions').get().n,0)}
+  finally{db.close()}
 })
 
 test('line comments validate anchors and preserve the original draft across failed or cancelled revisions',async t=>{

@@ -44,11 +44,20 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
           const independent=(rejectSecond||reviseFirst)&&issueIds.length===2
           const newText=scope.comments?.some(comment=>comment.body.includes('semicolon'))?'return 1;':loopScenario&&round===1?'return 3':'return 1'
           call=['graph_fix_edit',{path:'a.js',oldText:loopScenario&&round===2?'return 3':'return 2',newText,issueIds:independent?[issueIds[0]]:issueIds}]
-          fixStates.set(id,independent?'second':'edited')
+          fixStates.set(id,independent?'second':scope.comments?.length?'diff':'edited')
         }else if(state==='second'){
           call=['graph_fix_edit',{path:'a.js',oldText:'return 5',newText:'return 4',issueIds:[issueIds[1]]}]
           fixStates.set(id,'edited')
-        }else if(state==='edited'){call=['graph_fix_finish',{report:JSON.stringify({items:issueIds.map(id=>({id,status:'addressed',reason:'Restored return value.'})),summary:'Proposed return contract repair.'})}];fixStates.set(id,'finished')}
+        }else if(state==='diff'){
+          call=['graph_fix_diff',{page:1}]
+          fixStates.set(id,'edited')
+        }else if(state==='edited'){
+          const report={items:issueIds.map(id=>({id,status:'addressed',reason:'Restored return value.'})),summary:'Proposed return contract repair.'}
+          if(scope.comments?.length)report.responses=scope.comments.map(comment=>({
+            commentId:comment.id,status:'addressed',reason:'Added the requested semicolon.',hunkIds:scope.hunks.map(hunk=>hunk.id)
+          }))
+          call=['graph_fix_finish',{report:JSON.stringify(report)}];fixStates.set(id,'finished')
+        }
       } else if (!peer) {
         const data=await review.handle(project,parent,{action:'review-progress',id:regression?repair.repairReviewId:snapshot.id,path:'a.js'},new AbortController().signal)
         const role=data.contextRuns.find(run=>run.childSessionId===id)?.role
@@ -91,11 +100,12 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
       for(const record of value?.records??[]){
         const validation=record.type==='repair-validation'?record.value:record.type==='review-metadata'?record.value?.repairValidation:null
         if(validation)validationSeen.push({type:record.type,status:validation.testStatus,sessionId:exec.agent.id})
-        if(record.type==='fix-scope')fixScopes.push({sessionId:exec.agent.id,issueIds:record.issues.map(issue=>issue.id),...(reviseFirst&&{comments:[],prior:[]})})
+        if(record.type==='fix-scope')fixScopes.push({sessionId:exec.agent.id,issueIds:record.issues.map(issue=>issue.id),...(reviseFirst&&{comments:[],prior:[],hunks:[]})})
+        if(record.type==='fix-hunk')fixScopes.find(item=>item.sessionId===exec.agent.id).hunks.push(record)
         if(record.type==='fix-comment'){
-          const {issueId,path,side,line,body,code}=record
+          const {id,issueId,path,side,line,body,code}=record
           const scope=fixScopes.find(item=>item.sessionId===exec.agent.id)
-          scope.comments.push({issueId,path,side,line,body,code})
+          scope.comments.push({id,issueId,path,side,line,body,code})
         }
         if(record.type==='prior-fix'){
           const {issueId,path,before,after,version}=record
@@ -126,7 +136,8 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario
     const {repair}=await waitForRepair(signal)
     if(repair.status!=='awaiting-approval'||repair.error)throw new Error('Revision failed: '+JSON.stringify(repair))
     const {version,comments,history,files,token}=await request('repair-preview')
-    const revision={status:repair.status,validated:!!repair.validation,source:await readFile(join(root,'a.js'),'utf8'),version,comments,history,
+    const comparison=await request('repair-compare',{fromVersion:1,toVersion:2})
+    const revision={status:repair.status,validated:!!repair.validation,source:await readFile(join(root,'a.js'),'utf8'),version,comments,history,comparison,
       commentChangedToken:saved.token!==decision.token,revisionChangedToken:token!==saved.token,rows:files[0].diff.rows.filter(row=>row.kind!=='context')}
     // Keep the original token for the other approved proposal in a.js.
     decision.token=token

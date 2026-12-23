@@ -444,6 +444,7 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     if (input.action === 'repair-report') return repair.view(db,project,review,sessionId,true)
     if (input.action === 'repair-preview') return repair.preview({db,project,review,input})
+    if (input.action === 'repair-compare') return repair.compare({db,project,review,input})
     if (input.action === 'repair-comment') return repair.comment({db,project,review,input})
     if (input.action === 'cancel-repair') {repair.cancel(project,review,sessionId);return {status:'cancelling'}}
     if (['start-repair','revise-repair','apply-repair','start-re-review'].includes(input.action)) {

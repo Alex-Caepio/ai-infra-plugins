@@ -7,6 +7,43 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import test from 'node:test'
+import { createFixAssignment } from '../graph-ui/review-repair.mjs'
+
+test('native Fixer binds one response per comment to the latest reviewed hunks',()=>{
+  const path='helper.js',issueIds=['issue'],source='export const value = 1\n'
+  function assignment(){
+    const fix=createFixAssignment({baseline:{entries:new Map()},issues:[{id:'issue',finding:{path}}],allowedPaths:[path],
+      signal:new AbortController().signal,records:[
+        {type:'prior-fix',path,before:null,after:source},
+        {type:'fix-comment',id:'first'},{type:'fix-comment',id:'second'},
+      ]})
+    fix.context(1)
+    fix.create({path,source,issueIds})
+    return fix
+  }
+  const report={items:[{id:'issue',status:'addressed',reason:'Proposed helper.'}]}
+  assert.ok(assignment().finish(report).complete)
+  const fix=assignment()
+  fix.edit({path,oldText:'1',newText:'2',issueIds})
+  const stale=fix.diff(1).records[0].id
+  fix.edit({path,oldText:'2',newText:'3',issueIds})
+  assert.throws(()=>fix.finish(report),/graph_fix_diff/)
+  const current=fix.diff(1).records[0].id
+  assert.notEqual(current,stale)
+  const linked={commentId:'first',status:'partial',reason:'Updated the constant.',hunkIds:[current]}
+  const pending={commentId:'second',status:'unresolved',reason:'Needs more context.',hunkIds:[]}
+  const finish=(...responses)=>fix.finish({...report,responses})
+  assert.throws(()=>finish(linked),/one response/)
+  assert.throws(()=>finish(linked,linked),/commentId/)
+  assert.throws(()=>finish(linked,{...pending,commentId:'invented'}),/commentId/)
+  assert.throws(()=>finish({...linked,hunkIds:[stale]},pending),/hunkIds/)
+  assert.throws(()=>finish({...linked,hunkIds:[current,current]},pending),/hunkIds/)
+  assert.throws(()=>finish({...linked,hunkIds:[]},pending),/Cite/)
+  assert.throws(()=>finish(linked,{...pending,hunkIds:[current]}),/unresolved/)
+  assert.throws(()=>finish({...linked,reason:' '},pending),/reason/)
+  assert.ok(finish(linked,pending).complete)
+  assert.deepEqual(fix.result().responses,[linked,pending])
+})
 
 const run=promisify(execFile)
 async function runWebFixture(options,patch,resultPath){
@@ -132,7 +169,7 @@ for(const {web,rejectSecond} of [{web:false},{web:true},{web:false,rejectSecond:
   assert.deepEqual(headers.map(header=>header.id),[firstSessionId,secondSessionId]);assert.ok(headers.every(header=>!header.isSeeded&&!header.parentSession))
   const fixer=(web?execution:originalExecution).runs.find(run=>run.sessionId===repair.fixer.childSessionId)
   assert.equal(fixer.status,'completed');assert.ok(fixer.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_edit')))
-  assert.deepEqual(toolsByChild[fixer.sessionId].sort(),['graph_fix_context','graph_fix_create','graph_fix_edit','graph_fix_finish','graph_fix_read'])
+  assert.deepEqual(toolsByChild[fixer.sessionId].sort(),['graph_fix_context','graph_fix_create','graph_fix_diff','graph_fix_edit','graph_fix_finish','graph_fix_read'])
   for(const verifier of repair.verifiers){const child=reReviewExecution.runs.find(run=>run.sessionId===verifier.childSessionId);assert.ok(child);assert.equal(child.status,'completed');assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_review_report')))}
 })
 
@@ -168,8 +205,27 @@ test('Web sends a line comment to a fresh native Fixer and preserves the other s
     assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_edit')))
   }
   assert.equal(revisionScope.captured,initial.source)
-  assert.deepEqual(revisionScope.comments,[{...comment,issueId:first,code:'export function a() { return 1 }'}])
+  const commentId=revision.history[0].comments[0].id,code='export function a() { return 1 }'
+  assert.deepEqual(revisionScope.comments,[{...comment,id:commentId,issueId:first,code}])
   assert.deepEqual(revisionScope.prior,[{issueId:first,version:1,path:'a.js',before:initial.source,after:initial.source.replace('return 2','return 1')}])
+  const revisionRun=execution.runs.find(run=>run.sessionId===revisionScope.sessionId)
+  assert.ok(revisionRun.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_diff')))
+  assert.equal(revisionScope.hunks.length,1)
+  const {id:hunkId,path}=revisionScope.hunks[0]
+  assert.ok(hunkId);assert.equal(path,'a.js')
+  const {comparison}=revision
+  assert.deepEqual(comparison.versions,[1,2])
+  assert.deepEqual(comparison.history[0].responses,revision.history[0].responses)
+  assert.equal(comparison.history[0].responses.length,1)
+  const response=comparison.history[0].responses[0]
+  assert.equal(response.commentId,commentId);assert.equal(response.status,'addressed')
+  assert.equal(response.reason,'Added the requested semicolon.');assert.equal(response.code,code)
+  assert.deepEqual(response.hunkIds,[hunkId])
+  assert.equal(comparison.files.length,1)
+  assert.equal(comparison.files[0].path,path)
+  assert.deepEqual(comparison.files[0].diff.rows.filter(row=>row.kind!=='context').map(row=>[row.kind,row.text,row.hunkId]),[
+    ['removed',code,hunkId],['added','export function a() { return 1; }',hunkId],
+  ])
   assert.equal(final.repair.rounds.length,1)
   assert.equal(final.repair.verifiedConfirmed,2)
   assert.deepEqual(final.repair.targetIds,[first,second])
