@@ -55,7 +55,7 @@ function adaptBody(body) {
     .replace(/--root \.(?=\s|`|$)/g, '--root "<repo-root>"')
 }
 
-export function buildSkills(repoRoot, pluginName, destDir) {
+export function buildSkills(repoRoot, pluginName, destDir, instructions = harnessInstructions) {
   if (!Object.hasOwn(exampleTool, pluginName)) throw new Error(`Unknown plugin: ${pluginName}`)
   const src = join(repoRoot, 'antigravity', pluginName, 'skills')
   const names = readdirSync(src).sort()
@@ -67,7 +67,7 @@ export function buildSkills(repoRoot, pluginName, destDir) {
     const body = adaptBody(source.slice(header[0].length))
     const folder = join(destDir, name)
     mkdirSync(folder, { recursive: true })
-    writeFileSync(join(folder, 'SKILL.md'), `${header[0]}\n${harnessInstructions(pluginName, body)}\n${body}`)
+    writeFileSync(join(folder, 'SKILL.md'), `${header[0]}\n${instructions(pluginName, body)}\n${body}`)
   }
   return names.length
 }

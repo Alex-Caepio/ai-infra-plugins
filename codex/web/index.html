@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Graph Map · Codex</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+        <rect width="26" height="26" rx="8" fill="currentColor"/>
+        <path d="M6.5 8.5 11 13l-4.5 4.5M13 17.5h6" fill="none" stroke="var(--base)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      Codex
+    </div>
+    <span id="project">Opening workspace…</span>
+    <div class="session">
+      <span id="connection" role="status"></span>
+      <select id="conversation" aria-label="Codex conversation" disabled></select>
+      <button id="open-import" title="Open an existing Codex thread from this project">Import thread</button>
+    </div>
+  </header>
+  <nav role="tablist" aria-label="Workspace views">
+    <button role="tab" data-view="chat" aria-controls="chat">Chat</button>
+    <button role="tab" data-view="trajectory" aria-controls="trajectory">Trajectory</button>
+    <button role="tab" data-view="graph" aria-controls="graph" aria-selected="true">Graph Map</button>
+  </nav>
+  <div id="notice" role="alert" hidden></div>
+  <main>
+    <section id="graph" role="tabpanel" aria-label="Graph Map"></section>
+    <section id="chat" role="tabpanel" aria-label="Chat" hidden>
+      <header class="row">
+        <h1>Chat</h1>
+        <span id="continue" hidden>Continue in your terminal <code></code></span>
+      </header>
+      <div id="messages" role="log" aria-label="Conversation messages"></div>
+      <form id="ask">
+        <textarea aria-label="Codex prompt" rows="3" maxlength="20000" placeholder="Ask Codex about this project…" required></textarea>
+        <div class="row">
+          <span id="ask-hint">Read-only Codex chat · Ctrl or ⌘ + Enter to send</span>
+          <button type="submit" class="primary" disabled>Ask Codex</button>
+        </div>
+      </form>
+    </section>
+    <section id="trajectory" role="tabpanel" aria-label="Trajectory" hidden>
+      <div class="ledger">
+        <header class="row">
+          <h1>Trajectory <span id="count"></span></h1>
+          <button id="split" aria-pressed="false" aria-controls="replay">Split view</button>
+        </header>
+        <div id="events" aria-label="Agent actions"></div>
+      </div>
+      <div id="divider" role="separator" aria-label="Resize Trajectory and Replay" tabindex="0"
+        aria-valuemin="24" aria-valuemax="65" title="Drag or use the arrow keys to resize. Double-click to reset." hidden></div>
+      <section id="replay" aria-label="Graph replay" hidden></section>
+    </section>
+    <section id="module" role="tabpanel" hidden></section>
+  </main>
+  <dialog id="import" aria-labelledby="import-title">
+    <form>
+      <h1 id="import-title">Import a Codex thread</h1>
+      <p>Paste a thread ID from this workspace. The conversation and agent actions will appear in Chat and Trajectory.</p>
+      <label>Thread ID
+        <input name="threadId" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required autofocus
+          pattern="[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+          title="Enter the UUID of an existing Codex thread">
+      </label>
+      <p role="alert"></p>
+      <div class="row">
+        <button type="button">Cancel</button>
+        <button class="primary" type="submit">Import thread</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

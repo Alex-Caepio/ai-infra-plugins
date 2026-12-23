@@ -97,7 +97,9 @@ async function projectTurn(observation, task, root, signal) {
       if (!data || !count(time)) { trace.partial = true; continue }
       if (type === 'user/message' && data.source?.kind === 'user' && !userMessageSeen) {
         userMessageSeen = true
-        trace.promptHash = scenarioPromptHash(data.content)
+        // Codex captures only a digest of the prompt in the local hook journal.
+        trace.promptHash = scenarioPromptHash(data.content) ??
+          (/^[a-f0-9]{64}$/.test(data.codexPromptHash) ? data.codexPromptHash : undefined)
       }
       if (type === 'step/start') {
         model = start(event, 'model', 'model')

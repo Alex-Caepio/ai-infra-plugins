@@ -29,6 +29,25 @@ jobs:
       - name: Check manifests, MCP commands and archive contents
         run: python3 .github/scripts/check-packages.py "$RUNNER_TEMP/antigravity"
 
+  codex:
+    name: Codex workbench
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+      - name: Install Codex CLI outside the checkout
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex-tools" --no-audit --no-fund @openai/codex@0.179.0
+          echo "$RUNNER_TEMP/codex-tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Test native plugin installation, tasks and Graph Map without model calls
+        run: node --test --test-concurrency=2 codex/tests/*.test.mjs
+
   deepseek:
     name: DeepSeek Harness
     runs-on: ubuntu-24.04
