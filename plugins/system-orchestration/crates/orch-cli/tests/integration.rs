@@ -184,8 +184,35 @@ fn binary_cli_and_mcp_stdio_roundtrip() {
     .unwrap();
     std::fs::write(svc_b.join("README.md"), "billing consumer of order.placed\n").unwrap();
 
+    // Session creation probes the default provider. Give only this MCP child
+    // an offline CLI so the test can run on a clean Linux runner.
+    let mut server = Command::new(bin());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let providers = tmp.path().join("providers");
+        std::fs::create_dir(&providers).unwrap();
+        let claude = providers.join("claude");
+        std::fs::write(
+            &claude,
+            r#"#!/bin/sh
+case "$1" in
+    --version|--help) echo 'Claude Code (test fixture)' ;;
+    --print) echo '{"type":"result","subtype":"success","is_error":false,"result":"Inspected config"}' ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(providers).chain(std::env::split_paths(&path));
+        server.env("PATH", std::env::join_paths(dirs).unwrap());
+    }
+
     // Spawn `orch-engine mcp` and test real JSON-RPC 2.0 roundtrip.
-    let mut mcp = Command::new(bin())
+    let mut mcp = server
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
