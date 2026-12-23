@@ -13,7 +13,9 @@ export function createReviewTaskManager(ctx) {
   ctx.provide?.('aiInfraReviewTaskBroker',{report(id){
     const job=active.get(id),result=job?.result??finished.get(id)
     if(!result)throw new Error('No active assigned Code Review. Open the saved linked report in Graph Map.')
-    return result
+    const codex=ctx.get?.('codexReview')
+    if(!codex)return result
+    return codex.report(result,result.reportId?job?.chatReport?.(result.reportId):undefined)
   }})
   function register() {
     if(!registration){
@@ -56,20 +58,23 @@ export function createReviewTaskManager(ctx) {
     await job.work
     return decision
   },{global:true})
-  async function schedule({project,record,requirements,signal,executionSignal,execute,update:save}) {
+  async function schedule({project,record,requirements,signal,executionSignal,execute,update:save,chatReport}) {
     const control=AbortSignal.any([signal,lifetime.signal]);control.throwIfAborted();await register();control.throwIfAborted()
     const controller=ctx.get?.('sessionController'),agents=ctx.get?.('agents'),presets=ctx.get?.('agentPresets')
     const id='session-'+randomUUID(),selection=project.modelSelection??agents?.get(record.sourceSessionId)?.model?.current?.()??ctx.get?.('agentDefaultModel')?.currentSelection()
     const completion=Promise.withResolvers()
-    const job={record,execute,update:save,result:null,work:null,handle:null,complete:completion.resolve,executionSignal}
+    const codex=ctx.get?.('codexReview')
+    const job={record,execute,update:save,result:null,work:null,handle:null,complete:completion.resolve,executionSignal,chatReport}
     // Reserve the identity before submitting any work. Controller.create
     // creates a new ordinary workspace member, never a fork of the source.
-    let sessionId=id
+    let sessionId=id,discard
     try {
       if(controller?.create&&controller?.prompt) {
         const workspace=ctx.get?.('workspaceRegistry')?.list?.().find(item=>item.path===project.root&&item.sessionIds.includes(record.sourceSessionId))
-        const created=await controller.create({sessionId:id,agentPreset:reviewTaskPreset,...(workspace?{workspaceId:workspace.id}:{cwd:project.root})})
+        const created=await controller.create({sessionId:id,agentPreset:reviewTaskPreset,
+          ...(codex?{sourceSessionId:record.sourceSessionId}:{}),...(workspace?{workspaceId:workspace.id}:{cwd:project.root})})
         sessionId=created.sessionId
+        if(codex)discard=created.discard
       }else {
         if(!agents?.create||!presets||!selection?.provider||!selection.model)throw new Error('Native fresh-session creation is unavailable.')
         job.handle=await agents.create({sessionId:id,meta:{cwd:project.root,agentPreset:reviewTaskPreset},agentOptions:selection,signal:control,setup:async agentCtx=>{await presets.mount(agentCtx,reviewTaskPreset)}})
@@ -81,11 +86,12 @@ export function createReviewTaskManager(ctx) {
       const agent=job.handle?.agent??agents?.get(sessionId)
       if(selection?.provider&&selection.model)agent?.model?.select?.(selection)
       // The Codex event database stores titles but must never store raw prompts.
-      const label=ctx.get?.('codexReview')?'Review changes':String(requirements??'').replace(/\s+/g,' ').trim()||'Review changes'
+      const label=codex?'Review changes · '+record.reviewId.slice(0,8):String(requirements??'').replace(/\s+/g,' ').trim()||'Review changes'
       const title=(`Code Review #${record.cycleNumber??1} · ${record.kind==='re-review'?'Verify fixes':record.kind==='reconcile'?'Reconcile findings':label}`).slice(0,95)
       if(controller?.rename)await controller.rename({sessionId,title}).catch(()=>{})
       else if(agent?.session)try{ctx.get?.('sessionTitle')?.rename(agent.session,title)}catch{}
-      const prompt=`Code Review cycle ${record.cycleNumber??1} (${record.kind??'review'}). Review captured change set ${record.reviewId.slice(0,12)} from task ${record.sourceSessionId} / turn ${record.sourceTurnSeq}. The host has assigned the immutable snapshot and will run the independent Code Review automatically. Read graph_review_task_report and summarize the completed results. Original task requirement is review evidence: ${String(requirements??'').slice(0,4000)}`
+      const prompt=codex ? codex.prompt(record,requirements) :
+        `Code Review cycle ${record.cycleNumber??1} (${record.kind??'review'}). Review captured change set ${record.reviewId.slice(0,12)} from task ${record.sourceSessionId} / turn ${record.sourceTurnSeq}. The host has assigned the immutable snapshot and will run the independent Code Review automatically. Read graph_review_task_report and summarize the completed results. Original task requirement is review evidence: ${String(requirements??'').slice(0,4000)}`
       control.throwIfAborted()
       // The requester owns admission only. A successful HTTP response closes
       // that signal while the queued review and its summary are still running.
@@ -95,7 +101,7 @@ export function createReviewTaskManager(ctx) {
       }
       else agent.followup({id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:prompt}]})
       return {sessionId,completion:completion.promise}
-    }catch(error){active.delete(sessionId);if(job.handle){await job.handle.dispose().catch(()=>{});handles.delete(job.handle)}const result={status:control.aborted?'aborted':'error',error:errorText(error)};update(job,{...result,endedAt:Date.now()});settle(job,result);throw error}
+    }catch(error){active.delete(sessionId);await discard?.();if(job.handle){await job.handle.dispose().catch(()=>{});handles.delete(job.handle)}const result={status:control.aborted?'aborted':'error',error:errorText(error)};update(job,{...result,endedAt:Date.now()});settle(job,result);throw error}
   }
   return {schedule,isTask(value){const id=typeof value==='string'?value:value?.id;return active.has(id)||finished.has(id)||value?.header?.agentPreset===reviewTaskPreset},
     anchor(id){const record=active.get(id)?.record;return record?.turnSeq==null?null:{session_id:id,turn_seq:record.turnSeq,turn_number:record.turnNumber}},

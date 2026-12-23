@@ -286,7 +286,9 @@ export function mountWorkbench() {
   document.querySelector('.standalone-toolbar')?.append(actions)
   const quickReview = open => {
     const start = button('Start AI review', open, 'button compact primary graph-start-review')
-    start.title = 'Review working changes against HEAD in a new Harness task using the configured AI reviewers.'
+    start.title = document.documentElement.dataset.cleanReview === 'last-commit'
+      ? 'Review local changes or, if the working tree is clean, the latest commit in a new Harness chat.'
+      : 'Review working changes against HEAD in a new Harness task using the configured AI reviewers.'
     return start
   }
   const mapBody = document.querySelector('#graph-map .graph-map-body')

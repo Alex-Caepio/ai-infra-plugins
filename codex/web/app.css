@@ -59,6 +59,7 @@ button.primary:hover:not(:disabled) { opacity: .86 }
 #project::before { content: '/'; color: var(--muted); margin-right: 12px }
 .session { margin-left: auto; gap: 8px }
 #conversation { width: clamp(150px, 28vw, 340px); text-overflow: ellipsis }
+#review-chat { color: var(--accent); font-size: 13px; font-weight: 500; white-space: nowrap; text-underline-offset: 3px }
 #connection { font-size: 12px; color: var(--muted); text-transform: capitalize; margin-right: 6px }
 #connection:not(:empty)::before { content: ''; display: inline-block; margin-right: 6px; border-radius: 50%; width: 7px; height: 7px; background: currentColor }
 #connection[data-status=running] { color: var(--success) }
@@ -169,9 +170,9 @@ pre { background: var(--soft); padding: 12px; white-space: pre-wrap; border-radi
 
 @media (max-width: 740px) {
   .masthead { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px }
-  .session { margin: 0; grid-column: 1 / -1 }
+  .session { margin: 0; grid-column: 1 / -1; flex-wrap: wrap }
   #connection { font-size: 11px; margin-right: 0 }
-  #conversation { width: 0; flex: 1 }
+  #conversation { width: 0; flex: 1 1 120px }
   #trajectory:has(iframe) { grid-template: minmax(0, var(--ratio)) 6px minmax(0, 1fr) / minmax(0, 1fr) }
   #divider { cursor: row-resize; border-inline: 0; border-block: 1px solid var(--line) }
   .ledger header, #chat header { padding-block: 10px; gap: 4px }

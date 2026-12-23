@@ -99,6 +99,7 @@ function choose(id, next = view) {
     sessionId = id
     draft.value = drafts.get(id) || ''
     $('#continue').hidden = true
+    $('#review-chat').hidden = true
     updateSend()
     const url = new URL(location.href)
     url.searchParams.set('session', id)
@@ -135,6 +136,10 @@ async function refreshState() {
     const id = sessionId || (items.some(item => item.id === requested) ? requested : current.sessionId)
     if (!validSession(id)) throw new Error('No conversation yet. Import a Codex thread from this project.')
     const selected = items.find(item => item.id === id)
+    const chat = $('#review-chat')
+    chat.hidden = selected?.agentPreset !== 'graph-map-review-task' || !threadPattern.test(selected.threadId)
+    if (chat.hidden) chat.removeAttribute('href')
+    else chat.href = 'codex://threads/' + selected.threadId
     if (!selected) items.unshift({ id })
     const options = items.map(item => {
       const label = (item.parentSessionId ? '↳ ' : '') + (item.title ? item.title + ' · ' + item.id.slice(-8) : item.id)
