@@ -444,12 +444,14 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     }
     if (input.action === 'repair-report') return repair.view(db,project,review,sessionId,true)
     if (input.action === 'repair-preview') return repair.preview({db,project,review,input})
+    if (input.action === 'repair-comment') return repair.comment({db,project,review,input})
     if (input.action === 'cancel-repair') {repair.cancel(project,review,sessionId);return {status:'cancelling'}}
-    if (['start-repair','apply-repair','start-re-review'].includes(input.action)) {
+    if (['start-repair','revise-repair','apply-repair','start-re-review'].includes(input.action)) {
       if(automated(db).has(review.id)||[...jobs.values()].some(job=>job.snapshot===consensusKey&&job.status==='running')||
         [...runningRoles(db)].some(key=>key.startsWith(review.id+':'))||consensus.latest(db,review)?.status==='running')throw new Error('Wait for the final Code Review before starting repairs.')
       // Background operations survive closing the initiating iframe.
       if(input.action==='start-re-review')await repair.reReview({db,project,review,sessionId,repairId:input.repairId,roundNumber:input.roundNumber})
+      else if(input.action==='revise-repair')repair.revise({db,project,review,sessionId,input})
       else if(input.action==='apply-repair')repair.decide({db,project,review,sessionId,input})
       else repair.start({db,project,review,sessionId,reportId:input.reportId,issueIds:input.issueIds})
       return repair.view(db,project,review,sessionId)

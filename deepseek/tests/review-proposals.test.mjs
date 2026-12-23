@@ -3,7 +3,7 @@ import { mkdtemp,readFile,rm,writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { contentDigest,createFixAssignment,selectFixChanges } from '../graph-ui/review-repair.mjs'
+import { contentDigest,createFixAssignment,fixConflicts,replaceFixProposal,selectFixChanges } from '../graph-ui/review-repair.mjs'
 
 async function draft(t,before) {
   const directory=await mkdtemp(join(tmpdir(),'review-proposals-')),path='example.js'
@@ -85,4 +85,78 @@ test('deletions, insertions and repeated edits compose in either direction',asyn
   assert.equal(selectFixChanges(changes,['first'])[0].after,'abCg')
   assert.equal(selectFixChanges(changes,['second'])[0].after,'acdefgh')
   assert.equal(selectFixChanges(changes,['first','second'])[0].after,'aCgh')
+})
+
+test('a revised proposal replaces only its own edits and can remove a proposed file',async t=>{
+  const before='call(1, 200)'
+  const old=await draft(t,before),revision=await draft(t,before)
+  old.edit('call','check','first','second')
+  old.edit('1','50','first')
+  old.edit('200','6','second')
+  old.assignment.create({path:'old.js',source:'old()',issueIds:['first']})
+  const changes=old.finish(),saved=structuredClone(changes)
+  revision.edit('1','3','first')
+  revision.edit('call','check','first')
+  revision.assignment.create({path:'new.js',source:'newer()',issueIds:['first']})
+  const replacement=revision.finish(['second'])
+  const next=replaceFixProposal(changes,'first',replacement)
+  assert.deepEqual(changes,saved)
+  assert.deepEqual(selectFixChanges(next,['second']),selectFixChanges(changes,['second']))
+  assert.deepEqual(selectFixChanges(next,['first']),selectFixChanges(replacement,['first']))
+  assert.deepEqual(selectFixChanges(next,['first','second']).map(file=>file.after),['check(3, 6)','newer()'])
+  assert.equal(fixConflicts(next).size,0)
+  assert.throws(()=>replaceFixProposal(changes,'second',replacement),/issue|owner/i)
+  assert.throws(()=>replaceFixProposal(changes,'first',[{...replacement[0],before:'changed'}]),/baseline|capture/i)
+})
+
+test('revising a shared fix preserves both options and a later identical revision reconciles them',async t=>{
+  const before='return 200'
+  const old=await draft(t,before),revision=await draft(t,before),retry=await draft(t,before)
+  old.edit('200','7','first','second')
+  revision.edit('200','99','first')
+  retry.edit('200','99','second')
+  const next=replaceFixProposal(old.finish(),'first',revision.finish(['second']))
+  assert.equal(selectFixChanges(next,['first'])[0].after,'return 99')
+  assert.equal(selectFixChanges(next,['second'])[0].after,'return 7')
+  assert.deepEqual(fixConflicts(next),new Map([['first',new Set(['second'])],['second',new Set(['first'])]]))
+  assert.throws(()=>selectFixChanges(next,['first','second']),/conflict.*example.js/i)
+  const reconciled=replaceFixProposal(next,'second',retry.finish(['first']))
+  assert.equal(fixConflicts(reconciled).size,0)
+  assert.equal(reconciled[0].edits.length,1)
+  assert.equal(selectFixChanges(reconciled,['second','first'])[0].after,'return 99')
+})
+
+test('revision conflicts include competing new files, overlapping ranges and insertions',()=>{
+  const change=(before,start,end,text,id)=>[{path:'example.js',before,edits:[{start,end,text,issueIds:[id]}]}]
+  for(const [before,from,to,left,right] of [[null,0,0,0,0],['abc',1,1,1,1],['abc',0,2,1,1],['abc',1,3,0,2]]){
+    const shared=change(before,from,to,'A','one')
+    shared[0].edits[0].issueIds.push('two')
+    const updated=change(before,left,right,'B','two')
+    const next=replaceFixProposal(shared,'two',updated)
+    assert.deepEqual(selectFixChanges(next,['one']),selectFixChanges(shared,['one']))
+    assert.deepEqual(selectFixChanges(next,['two']),selectFixChanges(updated,['two']))
+    assert.ok(fixConflicts(next).get('two').has('one'))
+    assert.throws(()=>selectFixChanges(next,['one','two']),/conflict/i)
+    const same=replaceFixProposal(next,'one',change(before,left,right,'B','one'))
+    assert.equal(fixConflicts(same).size,0)
+    assert.equal(selectFixChanges(same,['one','two'])[0].after,selectFixChanges(updated,['two'])[0].after)
+  }
+})
+
+test('a broad revision conflicts with every covered proposal and keeps adjacent edits independent',()=>{
+  const file=edits=>[{path:'example.js',before:'abcdef',edits}]
+  const original=file([
+    {start:0,end:1,text:'A',issueIds:['first']},
+    {start:1,end:1,text:'!',issueIds:['prefix']},
+    {start:1,end:2,text:'B',issueIds:['second']},
+    {start:3,end:4,text:'D',issueIds:['third']},
+    {start:4,end:5,text:'E',issueIds:['fourth']},
+  ])
+  const next=replaceFixProposal(original,'first',file([{start:1,end:4,text:'X',issueIds:['first']}]))
+  const conflicts=fixConflicts(next)
+  assert.deepEqual(conflicts.get('first'),new Set(['second','third']))
+  assert.throws(()=>selectFixChanges(next,['first','third']),/conflict/i)
+  assert.equal(selectFixChanges(next,['first','prefix','fourth'])[0].after,'a!XEf')
+  const others=['second','third','fourth','prefix']
+  assert.deepEqual(selectFixChanges(next,others),selectFixChanges(original,others))
 })

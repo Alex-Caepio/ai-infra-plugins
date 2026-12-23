@@ -27,7 +27,7 @@ function download(data, filename='graph-map-review.json') {
 function ratio(value) { return !value || !value.total ? 'Unknown' : (100 * value.covered / value.total).toFixed(1) + '%' }
 function exact(value) { return value == null || !Number.isFinite(value) ? '—' : Number(value).toFixed(1) }
 
-function inlineDiff(file, mode, side, focus, onLine) {
+function inlineDiff(file, mode, side, focus, onLine, notes) {
   const view = el('div', 'review-code')
   const rows = file.diff?.rows
   if (!rows) {
@@ -55,7 +55,7 @@ function inlineDiff(file, mode, side, focus, onLine) {
     return view
   }
   const visible = new Set()
-  const changed = rows.flatMap((row, i) => row.kind !== 'context' || focus && (row.oldLine === focus.line || row.newLine === focus.line) ? [i] : [])
+  const changed = rows.flatMap((row, i) => row.kind !== 'context' || notes?.has(row) || focus && (row.oldLine === focus.line || row.newLine === focus.line) ? [i] : [])
   if (mode === 'full' || changed.length === 0 || side !== 'changes') rows.forEach((_, i) => visible.add(i))
   else for (const i of changed) for (let n = Math.max(0, i - 3); n < Math.min(rows.length, i + 4); n++) visible.add(n)
   const findings = file.findings ?? [], hit = new Map((file.coverage?.lines ?? []).map(item => [item.line, item.covered]))
@@ -106,6 +106,7 @@ function inlineDiff(file, mode, side, focus, onLine) {
       else node.prepend(other)
       view.append(node)
     }
+    notes?.render(row,view.lastElementChild)
   }
   // Keep the initial DOM bounded while making every proposed line inspectable.
   let index = 0
@@ -369,7 +370,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const eol = file.beforeEol === file.afterEol ? file.afterEol : [file.beforeEol, file.afterEol].filter(Boolean).join(' → ')
     const meta = el('div','review-diff-key')
     meta.append(badge('− Captured','removed'), badge('+ Proposed','added'), el('small','review-muted',eol))
-    const diff = inlineDiff(file, diffMode.value, 'changes')
+    meta.append(el('small','review-muted','Use + to comment on a line'))
+    const diff = inlineDiff(file, diffMode.value, 'changes', null, null, lineNotes(preview,file.path))
     diff.tabIndex = 0
     diff.setAttribute('aria-label', 'Proposed diff for ' + file.path)
     card.append(meta, diff)
@@ -835,19 +837,23 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     panel.append(controls,list);content.append(panel)
   }
   function approvalKey(repair) {
-    return repair?.status==='awaiting-approval' ? JSON.stringify([review.id,repair.id,repair.number]) : null
+    // Keep sibling decisions while the worker publishes a revised proposal.
+    const pending=repair?.status==='awaiting-approval'||repair?.roundStatus==='awaiting-approval'||repair?.revisingId
+    return pending?JSON.stringify([review.id,repair.id,repair.number]):null
   }
   function resetApprovals() {
     approvals?.preview?.controller.abort()
     approvals=undefined
     previewTools.replaceChildren()
     previewTools.hidden=true
+    diffMode.disabled=false
   }
   function closePreview() {
     if(!approvals?.preview)return
     approvals.preview.controller.abort()
     approvals.preview=undefined
     previewTools.replaceChildren()
+    diffMode.disabled=false
     approvals.sync()
     renderGraph()
   }
@@ -857,8 +863,117 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     cards.get(path)?.scrollIntoView({block:'nearest',inline:'center'})
     scheduleWires()
   }
+  const commentLocation=({side,line})=>(side==='before'?'Captured':'Proposed')+' · L'+line
+  function lineNotes(preview,path) {
+    const state=approvals,issueId=preview.proposal.id
+    const index=()=>Map.groupBy(preview.comments.filter(note=>note.path===path),note=>note.side+':'+note.line)
+    let notes=index()
+    const has=row=>notes.size&&(notes.has('before:'+row.oldLine)||notes.has('after:'+row.newLine))
+    function render(row,anchor){
+      let thread
+      const active=()=>approvals===state&&state.preview===preview&&!state.disabled&&!state.revisingId&&!repairRequest&&!preview.saving
+      const cells=anchor.classList.contains('review-line-pair')?[...anchor.children]:[anchor]
+      for(const cell of cells){
+        const side=cell.dataset.newLine?'after':'before'
+        const line=Number(cell.dataset.newLine??cell.dataset.oldLine)
+        if(!line)continue
+        const add=action('+',()=>edit({path,side,line}),'review-add-comment')
+        add.title='Add comment on '+commentLocation({side,line})
+        add.setAttribute('aria-label',add.title)
+        cell.append(add)
+      }
+      function ensureThread(){
+        if(!thread){thread=el('div','review-comment-thread');anchor.after(thread)}
+        return thread
+      }
+      function redraw(){
+        thread?.replaceChildren()
+        const comments=[...(notes.get('before:'+row.oldLine)??[]),...(notes.get('after:'+row.newLine)??[])]
+        for(const cell of cells){
+          const annotated=comments.some(note=>String(note.line)===cell.dataset[note.side==='before'?'oldLine':'newLine'])
+          cell.toggleAttribute('data-commented',annotated)
+        }
+        for(const comment of comments){
+          const item=el('div','review-line-comment'),bar=el('div','review-actions')
+          bar.append(el('strong','',commentLocation(comment)),action('Edit',()=>edit(comment),'review-link'),
+            action('Delete',()=>{if(!preview.editor)return save({commentId:comment.id,remove:true})},'review-link'))
+          item.append(bar,el('div','review-comment-body',comment.body))
+          ensureThread().append(item)
+        }
+        scheduleWires()
+      }
+      async function save(fields){
+        if(!active())return
+        preview.saving=true
+        state.sync()
+        try {
+          const data=await call('repair-comment',{...state.round,issueId,token:preview.token,...fields})
+          if(approvals!==state)return
+          state.choices.delete(issueId)
+          if(state.preview!==preview)return
+          preview.token=data.token
+          preview.comments=data.comments
+          preview.commentVersion=data.commentVersion
+          Object.assign(preview.proposal,{commentVersion:data.commentVersion,commentCount:data.comments.length})
+          notes=index()
+          preview.editor=undefined
+          redraw()
+        } finally {
+          preview.saving=false
+          state.sync()
+          void pollReview()
+        }
+      }
+      function edit(target){
+        if(!active())return
+        if(preview.editor){preview.editor.input.focus();return}
+        const editor=el('div','review-comment-editor'),input=el('textarea')
+        input.rows=3;input.maxLength=3000;input.value=target.body??''
+        input.placeholder='Describe the change you want Fixer to make'
+        input.setAttribute('aria-label','Line comment')
+        const submit=action('Save comment',()=>save({path,side:target.side,line:target.line,commentId:target.id,body:input.value.trim()}),'button compact review-fix-action')
+        const cancel=action('Cancel',()=>{
+          if(preview.saving)return
+          editor.remove();preview.editor=undefined;state.sync();scheduleWires()
+        })
+        const controls=el('div','review-actions')
+        controls.append(submit,cancel)
+        editor.append(el('strong','',commentLocation(target)),input,controls)
+        ensureThread().append(editor)
+        function sync(){
+          input.disabled=cancel.disabled=!active()
+          submit.disabled=input.disabled||!input.value.trim()
+        }
+        input.addEventListener('input',sync)
+        input.addEventListener('keydown',event=>{
+          if(event.isComposing)return
+          if(event.key==='Escape'){event.preventDefault();event.stopPropagation();cancel.click()}
+          if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();submit.click()}
+        })
+        preview.editor={input,sync}
+        state.sync();scheduleWires()
+        editor.scrollIntoView({block:'nearest',inline:'nearest'})
+        input.focus({preventScroll:true})
+      }
+      if(has(row))redraw()
+    }
+    return {has,render}
+  }
+  function feedbackHistory(history) {
+    const details=el('details','review-comment-history review-report-audit')
+    details.append(el('summary','','Feedback on earlier versions'))
+    for(const entry of history.toReversed()){
+      const group=el('section','review-feedback-version')
+      group.append(el('strong','','v'+entry.version+' → v'+(entry.version+1)),el('small','review-muted',entry.summary))
+      for(const note of entry.comments){
+        group.append(el('small','review-muted',note.path+' · '+commentLocation(note)),el('div','review-comment-body',note.body))
+      }
+      details.append(group)
+    }
+    return details
+  }
   async function showProposal(state,index) {
-    if(approvals!==state)return
+    if(approvals!==state||state.revisingId)return
     state.preview?.controller.abort()
     const proposal=state.proposals[index]
     const preview={proposal,index,controller:new AbortController()}
@@ -887,6 +1002,10 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       preview.path=anchor.path
       preview.graph=graph
       preview.token=result.token
+      preview.version=result.version
+      preview.commentVersion=result.commentVersion
+      preview.comments=result.comments??[]
+      preview.history=result.history??[]
       const previous=state.choices.get(proposal.id)
       if(previous?.decision==='accept'&&previous.token!==result.token)state.choices.delete(proposal.id)
     } catch(error) {
@@ -903,10 +1022,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     step.title=proposal.title
     const back=action('Previous fix',()=>showProposal(state,index-1))
     const next=action('Next fix',()=>showProposal(state,index+1))
-    back.disabled=index===0
-    next.disabled=index===state.proposals.length-1
     function choose(decision) {
-      if(approvals!==state||state.preview!==preview||repairRequest)return
+      if(approvals!==state||state.preview!==preview||repairRequest||state.disabled||state.revisingId||preview.saving||preview.editor)return
       const id=proposal.id
       if(state.choices.get(id)?.decision===decision)state.choices.delete(id)
       else state.choices.set(id,{id,decision,...(decision==='accept'&&{token:preview.token})})
@@ -914,24 +1031,49 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     }
     const accept=action('Accept',()=>choose('accept'),'button compact review-accept')
     const reject=action('Reject',()=>choose('reject'),'button compact review-reject')
+    const close=action('Close preview',closePreview)
+    const count=el('small','review-muted')
+    const revise=action('Send back to Fixer',async()=>{
+      if(approvals!==state||state.preview!==preview||revise.disabled||repairRequest)return
+      state.choices.delete(proposal.id)
+      state.revisingId=proposal.id
+      try{
+        await submitRepair('revise-repair',{...state.round,issueId:proposal.id,token:preview.token},()=>state.sync())
+      }catch(error){
+        state.revisingId=undefined
+        state.sync()
+        throw error
+      }
+    },'button compact review-fix-action')
     accept.setAttribute('aria-label','Accept')
     reject.setAttribute('aria-label','Reject')
     preview.sync=disabled=>{
+      if(state!==approvals||state.preview!==preview)return
+      const total=preview.comments?.length??0
+      count.textContent=total+' comment'+(total===1?'':'s')
+      revise.textContent=state.revisingId===proposal.id?'Revising…':'Send back to Fixer'
+      revise.disabled=disabled||!preview.token||!total
+      revise.title=!total?'Save a line comment to request a revision.':'Send all saved comments on this fix for a new preview.'
+      preview.editor?.sync()
+      diffMode.disabled=!!preview.editor||!!preview.saving
+      back.disabled=disabled||index===0
+      next.disabled=disabled||index===state.proposals.length-1
+      close.disabled=diffMode.disabled
       accept.disabled=disabled||!preview.token
       reject.disabled=disabled||(!preview.token&&!preview.error)
       const choice=state.choices.get(proposal.id)?.decision
       accept.setAttribute('aria-pressed',String(choice==='accept'))
       reject.setAttribute('aria-pressed',String(choice==='reject'))
     }
-    previewTools.replaceChildren(step)
+    previewTools.replaceChildren(step,badge('v'+(preview.version??proposal.version??1),'affected'))
     if(preview.files?.size>1){
       const files=select('Proposed file',[...preview.files.keys()].map(path=>[path,path]),preview.path)
       files.addEventListener('change',()=>focusProposalFile(preview,files.value))
       previewTools.append(files)
     }
     if(state.proposals.length>1)previewTools.append(back,next)
-    previewTools.append(accept,reject,action('Close preview',closePreview))
-    preview.sync(state.disabled||repairRequest)
+    previewTools.append(count,revise,accept,reject,close)
+    preview.sync(state.disabled||repairRequest||state.revisingId||preview.editor||preview.saving)
   }
   function renderDecisions(section,repair,busy) {
     const key=approvalKey(repair)
@@ -940,8 +1082,17 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       resetApprovals()
       approvals={key,round:{repairId:repair.id,roundNumber:repair.number},sourceReviewId:repair.sourceReviewId,proposals:repair.proposals,choices:new Map()}
     }
-    const state=approvals,{proposals,choices}=state
+    const state=approvals,{choices}=state,proposals=repair.proposals
+    const returning=state.revisingId
+    state.revisingId=repair.revisingId
     state.disabled=busy||!repair.canDecide
+    const previous=new Map(state.proposals.map(item=>[item.id,item]))
+    for(const proposal of proposals){
+      const prior=previous.get(proposal.id)
+      if(proposal.version!==prior?.version||proposal.commentVersion!==prior?.commentVersion)choices.delete(proposal.id)
+    }
+    state.proposals=proposals
+    if(state.preview)state.preview.proposal=proposals[state.preview.index]
     const panel=el('div','review-fix-decisions'),list=el('div','review-fix-list')
     const count=el('strong')
     count.setAttribute('aria-live','polite')
@@ -951,13 +1102,18 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       const row=action('',()=>showProposal(state,index),'review-proposal')
       const status=badge('Pending'),header=el('span','review-actions')
       header.append(el('strong','',`#${index+1} · ${proposal.title}`),status)
-      row.append(header,el('small','review-muted',`${proposal.path}:${proposal.line} · ${proposal.files.length} file${proposal.files.length===1?'':'s'}`),el('span','',proposal.reason))
+      const metadata=el('small','review-muted')
+      row.append(header,metadata,el('span','',proposal.reason))
       if(proposal.sharedWith?.length){
         const shared=proposal.sharedWith.map(id=>'#'+numbers.get(id))
         row.append(el('small','review-shared-edit','Shares edits with '+shared.join(', ')+'.'))
       }
+      if(proposal.conflictsWith?.length){
+        const conflicts=proposal.conflictsWith.map(id=>'#'+numbers.get(id))
+        row.append(el('small','review-shared-edit','Overlaps '+conflicts.join(', ')+'. Choose one alternative.'))
+      }
       list.append(row)
-      return {id:proposal.id,row,status}
+      return {id:proposal.id,row,status,metadata,proposal}
     })
     const actions=el('div','review-actions')
     function submit(discard){
@@ -969,19 +1125,32 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const apply=action('Apply accepted',()=>submit(false),'button compact review-fix-action')
     const discard=action('Discard all',()=>submit(true))
     actions.append(apply,discard)
-    panel.append(actions,list)
+    const warning=el('small','review-shared-edit','Accepted fixes overlap. Reject an alternative or ask Fixer to revise it.')
+    const history=el('div')
+    let displayed
+    panel.append(actions,warning,list,history)
     state.sync=()=>{
-      const disabled=state.disabled||repairRequest||state!==approvals
+      const disabled=!!(state.disabled||repairRequest||state!==approvals||state.revisingId||state.preview?.editor||state.preview?.saving)
       const accepted=[...choices.values()].filter(item=>item.decision==='accept').length
+      const overlaps=proposals.some(item=>choices.get(item.id)?.decision==='accept'&&item.conflictsWith?.some(id=>choices.get(id)?.decision==='accept'))
+      warning.hidden=!overlaps
       count.textContent=`${accepted} accepted · ${choices.size-accepted} rejected · ${proposals.length-choices.size} pending`
-      apply.disabled=disabled||!accepted||choices.size!==proposals.length
+      apply.disabled=disabled||!accepted||choices.size!==proposals.length||overlaps
       discard.disabled=disabled
       state.preview?.sync?.(disabled)
-      for(const {id,row,status} of rows){
+      if(displayed!==state.preview?.history){
+        displayed=state.preview?.history
+        history.replaceChildren()
+        if(displayed?.length)history.append(feedbackHistory(displayed))
+      }
+      history.hidden=!displayed?.length
+      for(const {id,row,status,metadata,proposal} of rows){
         const decision=choices.get(id)?.decision
-        row.disabled=repairRequest||state!==approvals
+        row.disabled=disabled
+        const comments=proposal.commentCount??0
+        metadata.textContent=`${proposal.path}:${proposal.line} · v${proposal.version??1} · ${proposal.files.length} file${proposal.files.length===1?'':'s'}`+(comments?' · '+comments+' comment'+(comments===1?'':'s'):'')
         row.setAttribute('aria-pressed',String(state.preview?.proposal.id===id))
-        status.textContent=decision==='accept'?'Accepted':decision==='reject'?'Rejected':'Pending'
+        status.textContent=state.revisingId===id?'Revising…':decision==='accept'?'Accepted':decision==='reject'?'Rejected':'Pending'
         status.dataset.kind=decision==='accept'?'added':decision==='reject'?'removed':''
       }
       if(state.preview&&list.isConnected){
@@ -992,14 +1161,19 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     }
     section.append(panel)
     state.sync()
-    if(first)void showProposal(state,0).catch(reportError)
+    const current=state.preview,proposal=current?.proposal
+    const outdated=current?.token&&!current.saving&&(proposal.version!==current.version||proposal.commentVersion!==current.commentVersion)
+    if(first||returning||outdated){
+      const index=returning?proposals.findIndex(item=>item.id===returning):current?.index??0
+      if(index>=0)void showProposal(state,index).catch(reportError)
+    }
   }
   function renderRepair(content,repair,full=false,busy=false) {
     if(!repair||repair.status==='idle')return
     const section=el('section','review-repair-panel')
     const status=repair.status==='awaiting-approval'?'Awaiting decisions':repair.status==='awaiting-review'?'Ready for re-review':repair.status
     section.append(el('strong','','Selected fixes'),badge(status,repair.status==='completed'?'added':'finding'))
-    if(repair.status==='awaiting-approval')renderDecisions(section,repair,busy)
+    if(repair.status==='awaiting-approval'||repair.revisingId)renderDecisions(section,repair,busy)
     if(repair.decisions?.length){
       const accepted=repair.decisions.filter(choice=>choice.decision==='accept').length
       section.append(el('small','review-muted',`${accepted} accepted · ${repair.decisions.length-accepted} rejected`))
@@ -1031,11 +1205,13 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       if(full&&repair.pendingIssues?.length){const pending=el('details','review-report-audit');pending.append(el('summary','','Remaining confirmed findings'));for(const issue of repair.pendingIssues)pending.append(el('p','review-muted',issue.path+' · '+issue.title));section.append(pending)}
     }
     if(repair.validation&&repair.validation.fingerprint!==review.repairValidation?.fingerprint)renderValidation(section,repair.validation,review.repairValidation?`Latest repair #${repair.number} tests & evals`:'Post-fix tests & evals')
-    if(repair.fixer){
-      const row=el('div','review-context-run');row.append(badge('Native Fixer','reviewer'),badge(repair.fixer.status,repair.fixer.status==='completed'?'added':'finding'))
-      if(repair.fixer.pagesRead!=null)row.append(el('small','review-muted',repair.fixer.pagesRead+' / '+repair.fixer.totalPages+' evidence pages · '+(repair.fixer.plannedFiles??0)+' staged files'))
-      if(repair.fixer.callId)row.append(action('Fixer Trajectory ↗',()=>trajectory(repair.fixer),'review-link'))
-      if(repair.fixer.summary)row.append(el('p','',repair.fixer.summary))
+    for(const fixer of [repair.fixer,repair.revisionFixer]){
+      if(!fixer)continue
+      const revision=fixer===repair.revisionFixer
+      const row=el('div','review-context-run');row.append(badge(revision?'Fixer revision':'Native Fixer','reviewer'),badge(fixer.status,fixer.status==='completed'?'added':'finding'))
+      if(fixer.pagesRead!=null)row.append(el('small','review-muted',fixer.pagesRead+' / '+fixer.totalPages+' evidence pages · '+(fixer.plannedFiles??0)+' staged files'))
+      if(fixer.callId)row.append(action(revision?'Revision Trajectory ↗':'Fixer Trajectory ↗',()=>trajectory(fixer),'review-link'))
+      if(fixer.summary)row.append(el('p','',fixer.summary))
       section.append(row)
     }
     if(repair.changes?.length)section.append(el('small','review-muted',repair.changes.length+' applied files · '+repair.changes.map(change=>change.path).join(', ')))

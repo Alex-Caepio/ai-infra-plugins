@@ -399,3 +399,112 @@ test('a failed post-fix test reaches reviewers and prevents a clean final repair
   assert.equal(runs,1);assert.equal(reviewedFailure,true);assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,1)
   assert.equal(repair.rounds.length,1);assert.equal(repair.status,'needs-review');assert.equal(repair.validation.testStatus,'fail');assert.match(repair.error,/tests or evals failed/)
 })
+
+async function revisionFixture(t) {
+  const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
+  const nativeReview=fixtureNative({extraFile:true}),initial=nativeReview.fix,received=[]
+  const make=()=>createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
+  let service=make(),behavior='revise'
+  t.after(()=>service.dispose())
+  const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  const ready=await prepare(query),issueId=ready.proposals[0].id,round=identity(ready)
+  const request=(action,{token},data={})=>query(action,{...round,issueId,token,...data})
+  nativeReview.fix=async args=>{
+    if(behavior==='unchanged')return initial(args)
+    const assignment=args.makeFixAssignment(12000,args.onProgress),records=[]
+    for(let page=1;page;){const data=assignment.context(page);records.push(...data.records);page=data.nextPage}
+    received.push(records)
+    if(behavior==='fail')throw new Error('Revision offline')
+    if(behavior==='block')await new Promise((resolve,reject)=>{
+      args.signal.throwIfAborted()
+      args.signal.addEventListener('abort',()=>reject(args.signal.reason),{once:true})
+    })
+    await assignment.read('a.js')
+    assignment.edit({path:'a.js',oldText:'return 2',newText:behavior==='revise'?'return 1;':'return (1);',issueIds:[issueId]})
+    assignment.finish({items:[{id:issueId,status:'addressed',reason:'Revised the proposed return.'}],summary:'Updated after feedback.'})
+    return {...assignment.result(),changes:assignment.changes(),childSessionId:'revision-child'}
+  }
+  return {root,ready,issueId,query,received,behavior:value=>{behavior=value},read:()=>preview(query,ready,issueId),
+    comment:(data,input)=>request('repair-comment',data,input),revise:data=>request('revise-repair',data),
+    restart:async()=>{await service.dispose();service=make();await query('restore')},
+    apply:data=>query('apply-repair',{...round,decisions:[{id:issueId,decision:'accept',token:data.token}]})}
+}
+
+test('line comments persist against an exact fix version and revised previews require fresh approval',async t=>{
+  const f=await revisionFixture(t),first=await f.read()
+  assert.equal(first.version,1);assert.deepEqual(first.comments,[])
+  const added=await f.comment(first,{path:'a.js',line:1,side:'after',body:' Please add a semicolon. ',code:'ignored'})
+  const edited=await f.comment(added,{commentId:added.comments[0].id,body:'Add a semicolon.'})
+  const removed=await f.comment(edited,{path:'a.js',line:1,side:'before',body:'Keep the function name.'})
+  const extra=await f.comment(removed,{path:'helper.js',line:1,side:'after',body:'Remove this helper.'})
+  const temp=await f.comment(extra,{path:'a.js',line:1,side:'after',body:'Draft only'})
+  const saved=await f.comment(temp,{commentId:temp.comments.at(-1).id,remove:true})
+  assert.equal(saved.comments.length,3);assert.notEqual(saved.token,first.token)
+  await f.restart()
+  assert.deepEqual((await f.read()).comments,saved.comments)
+  assert.equal((await f.query('repair-report')).proposals[0].commentCount,3)
+  await assert.rejects(f.apply(first),/preview/i)
+  await f.revise(saved)
+  const ready=await settle(f.query)
+  assert.equal(ready.status,'awaiting-approval',ready.error);assert.equal(ready.rounds.length,1)
+  assert.equal(ready.revisionFixer.childSessionId,'revision-child')
+  assert.equal(ready.proposals[0].version,2);assert.equal(ready.proposals[0].commentCount,0)
+  assert.ok(!ready.validation&&!ready.applied)
+  assert.ok(!JSON.stringify(ready).includes('Add a semicolon.'))
+  const evidence=f.received[0]
+  assert.deepEqual(evidence.filter(r=>r.type==='fix-comment').map(r=>[r.issueId,r.side,r.line,r.code,r.body]),[
+    [f.issueId,'after',1,'export function a(){return 1}','Add a semicolon.'],
+    [f.issueId,'before',1,'export function a(){return 2}','Keep the function name.'],
+    [f.issueId,'after',1,'export const result = 1','Remove this helper.']])
+  assert.equal(evidence.find(r=>r.type==='prior-fix'&&r.path==='a.js').after,'export function a(){return 1}\n')
+  await f.restart()
+  const second=await f.read()
+  assert.notEqual(second.token,saved.token);assert.equal(second.version,2);assert.deepEqual(second.comments,[])
+  assert.deepEqual(second.history[0].comments,saved.comments)
+  assert.equal(second.files.length,1);assert.equal(second.files[0].diff.rows.at(-1).text,'export function a(){return 1;}')
+  await assert.rejects(f.apply(saved),/preview/i)
+  await assert.rejects(f.revise(saved),/preview/i)
+  f.behavior('another')
+  await f.revise(await f.comment(second,{path:'a.js',line:1,side:'after',body:'Also add parentheses.'}))
+  await settle(f.query)
+  const third=await f.read()
+  assert.equal(third.version,3);assert.equal(third.history.length,2)
+  assert.equal(await readFile(join(f.root,'a.js'),'utf8'),'export function a(){return 2}\n')
+  await f.apply(third)
+  assert.equal((await settle(f.query)).status,'awaiting-review')
+  assert.equal(await readFile(join(f.root,'a.js'),'utf8'),'export function a(){return (1);}\n')
+  await assert.rejects(readFile(join(f.root,'helper.js')),{code:'ENOENT'})
+})
+
+test('line comments validate anchors and preserve the original draft across failed or cancelled revisions',async t=>{
+  const f=await revisionFixture(t),first=await f.read(),valid={path:'a.js',side:'after',line:1,body:'Please revise.'}
+  await assert.rejects(f.revise(first),/comment/i)
+  for(const invalid of [{line:0},{line:2},{line:1.2},{path:'b.js'},{path:'helper.js',side:'before'},{side:'added'},{body:'   '},{body:'x'.repeat(3001)},{commentId:'unknown',remove:true}]){
+    await assert.rejects(f.comment(first,{...valid,...invalid}),/comment|line|preview/i)
+  }
+  const saved=await f.comment(first,valid)
+  await assert.rejects(f.comment(first,valid),/preview/i)
+  for(const behavior of ['fail','unchanged','block']){
+    f.behavior(behavior)
+    await f.revise(saved)
+    if(behavior==='block'){
+      await assert.rejects(f.revise(saved),/running/i)
+      await assert.rejects(f.apply(saved),/running/i)
+      await f.query('cancel-repair')
+    }
+    const result=await settle(f.query)
+    assert.equal(result.status,'awaiting-approval',result.error);assert.ok(result.canDecide&&result.error)
+    assert.equal((await f.read()).token,saved.token)
+    assert.deepEqual((await f.read()).comments,saved.comments)
+  }
+  await writeFile(join(f.root,'a.js'),'// Newer source\n')
+  const count=f.received.length
+  await f.revise(saved)
+  const stale=await settle(f.query)
+  assert.match(stale.error,/working tree changed/i);assert.equal(stale.status,'awaiting-approval')
+  assert.equal(f.received.length,count)
+  assert.equal(await readFile(join(f.root,'a.js'),'utf8'),'// Newer source\n')
+  assert.equal((await approve(f.query,stale,()=>false)).status,'discarded')
+})
