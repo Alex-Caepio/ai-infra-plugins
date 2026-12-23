@@ -6,3 +6,9 @@ target/
 .orch/
 .context-graph/
 .agent-guardrails/
+/memory-bank/local/
+/project-brain/local/
+/project-brain/control/
+/project-brain/dynamic/
+/project-brain/indexes/
+/project-brain/archive/

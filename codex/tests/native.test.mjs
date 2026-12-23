@@ -43,7 +43,7 @@ async function scriptedServer() {
   const {createInterface} = await import('node:readline')
   const {randomUUID} = await import('node:crypto')
   const {default:assert} = await import('node:assert/strict')
-  const threads = new Map(), pending = new Map()
+  const threads = new Map(), pending = new Map(), submitted = new Map()
   assert.equal(process.env.AI_INFRA_INTERNAL_CODEX,'1')
   const send = message => console.log(JSON.stringify(message))
   createInterface({input:process.stdin}).on('line',async line=>{
@@ -55,6 +55,7 @@ async function scriptedServer() {
       return respond({thread:{id:params.threadId,cwd:params.threadId.startsWith('00000000-')?process.env.HOME:process.cwd()}})
     }
     if (method === 'thread/turns/list') {
+      if(submitted.has(params.threadId))return respond({data:submitted.get(params.threadId)})
       if (params.cursor) return respond({data:[{id:'history2',status:'completed',startedAt:21,completedAt:22,items:[
         {id:'call',type:'commandExecution',command:'echo private data',exitCode:0},{id:'agent',type:'agentMessage',text:'saved answer'}]}]})
       return respond({data:[{id:'history1',status:'completed',startedAt:10,completedAt:20,items:[
@@ -75,6 +76,9 @@ async function scriptedServer() {
     const threadId = params.threadId,turnId = randomUUID()
     const tools = threads.get(threadId)
     const input = params.input[0].text
+    if(!submitted.has(threadId))submitted.set(threadId,[])
+    submitted.get(threadId).push({id:turnId,status:'completed',startedAt:21,completedAt:22,items:[
+      {type:'userMessage',content:params.input},{type:'agentMessage',text:'Answer to '+input}]})
     respond({turn:{id:turnId}})
     if (input === 'wait') return
     if (input === 'disconnect') process.exit(1)
@@ -186,10 +190,39 @@ test('independent Codex review cycles run real reviewer, peer and staged Fixer b
     assert.equal(row.agentPreset,reviewTaskPreset)
     assert.ok(row.threadId && !ids.has(row.threadId))
     assert.equal((await native.importThread(row.threadId)).sessionId,scheduled.sessionId)
+    assert.equal(events.session(scheduled.sessionId).turn,1)
     ids.add(row.threadId)
   }
   assert.equal(emitted.filter(([name])=>name==='subagent/start').length,8)
   assert.equal(emitted.filter(([name])=>name==='subagent/end').length,8)
+})
+
+test('a queued review outlives its HTTP response and still honors explicit cancellation',async t=>{
+  const {root,native,tasks,events} = await setup(t)
+  for (const cancel of [false,true]) {
+    const request = new AbortController(), execution = new AbortController()
+    const started = Promise.withResolvers(), release = Promise.withResolvers()
+    const record = {reviewId:randomUUID(),sourceSessionId:'source',sourceTurnSeq:0}
+    const scheduled = await tasks.schedule({project:{root},record,signal:request.signal,
+      executionSignal:cancel ? execution.signal : undefined,update(){},
+      async execute({signal}) {
+        started.resolve()
+        await release.promise
+        signal.throwIfAborted()
+        return {status:'completed'}
+      }})
+    // The host closes the response as soon as the task is queued.
+    request.abort()
+    await started.promise
+    if (cancel) execution.abort()
+    release.resolve()
+    const expected = cancel ? 'aborted' : 'completed'
+    assert.equal((await scheduled.completion).status,expected)
+    const chat = await finished(native,scheduled.sessionId)
+    assert.equal(chat.status,expected)
+    assert.equal(events.session(scheduled.sessionId).status,expected)
+    if (!cancel) assert.equal(chat.messages.at(-1).text,'Reviewed '+record.reviewId)
+  }
 })
 
 test('chat, explanations and explicit paginated import stay within the project and never inject into IDE threads',async t=>{
@@ -207,6 +240,8 @@ test('chat, explanations and explicit paginated import stay within the project a
   assert.equal((await finished(native,sessionId)).messages.at(-1).text,'Answer to first')
   assert.deepEqual(await native.ask({sessionId,prompt:'second'}),{sessionId})
   assert.equal((await finished(native,sessionId)).messages.length,4)
+  await native.importThread(sessionId)
+  assert.equal(events.session(sessionId).turn,2)
   const explanation = await explainWithModel(ctx,{root},{answer:'Link A to B',raw:{kind:'link'}},{sessionId,signal})
   assert.equal(explanation.explanationSource,'model')
   assert.match(explanation.answer,/Answer to .*Link A to B/)

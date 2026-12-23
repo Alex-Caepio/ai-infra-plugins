@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import { mkdir,mkdtemp,realpath,rm,writeFile } from 'node:fs/promises'
 import { dirname,join } from 'node:path'
@@ -63,8 +64,13 @@ test('validation uses native shell policy, preserves failed test evidence, redac
 test('removing a discovered test entry point cannot erase the previous validation requirement',async t=>{
   const terminal=await snapshot(t,{'a.js':'export const a=1','b.js':'export const b=2'})
   const patch={before:graph,after:graph,complete:true,files:[{path:'a.js'}]},project={root:terminal.directory},originalReview={before:graph,complete:true,validationScenarios:[],validationRunners:[]}
-  let runs=0
-  const shell={resolve:request=>request,async execute(request){assert.equal(request.command,'node --test');runs++;return {async result(){return {exitCode:0,stdout:{text:'# tests 0\n'},stderr:{text:''}}}}}}
-  const result=await validateRepair({ctx:{get:key=>key==='shell'?shell:null},project,sessionId:'source-session',patch,originalReview,terminal,signal:new AbortController().signal,attest:async()=>true,previousTests:[{id:'./node',workdir:'.',runner:'node',command:'node --test',status:'fail'}]})
-  assert.equal(runs,1);assert.equal(result.testStatus,'unknown');assert.equal(result.status,'unknown')
+  for(const [reporter,color] of [['tap','0'],['spec','0'],['spec','1'],['missing','0']]){
+    const text=reporter==='missing'?'':execFileSync(process.execPath,['--test','--test-reporter='+reporter],{
+      cwd:terminal.directory,encoding:'utf8',env:{FORCE_COLOR:color}
+    })
+    let runs=0
+    const shell={resolve:request=>request,async execute(request){assert.equal(request.command,'node --test');runs++;return {async result(){return {exitCode:0,stdout:{text},stderr:{text:''}}}}}}
+    const result=await validateRepair({ctx:{get:key=>key==='shell'?shell:null},project,sessionId:'source-session',patch,originalReview,terminal,signal:new AbortController().signal,attest:async()=>true,previousTests:[{id:'./node',workdir:'.',runner:'node',command:'node --test',status:'fail'}]})
+    assert.equal(runs,1);assert.equal(result.testStatus,'unknown',text);assert.equal(result.status,'unknown')
+  }
 })

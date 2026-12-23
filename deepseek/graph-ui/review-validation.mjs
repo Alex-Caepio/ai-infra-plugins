@@ -84,9 +84,9 @@ function redact(text){
     .replace(/((?:authorization|api[_-]?key|access[_-]?token|password|passwd|secret|credential)\s*[:=]\s*)(?:Bearer\s+)?[^\s,;]+/gi,'$1[redacted]')
     .replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/g,'$1[redacted]@').replace(/([?&](?:token|key|password|secret|signature)=)[^&\s]+/gi,'$1[redacted]')
 }
-function diagnostics(result){
-  const lines=redact((result.stderr?.text??'')+'\n'+(result.stdout?.text??'')).split('\n').map(line=>line.trim()).filter(Boolean)
-  const relevant=lines.filter(line=>/\b(?:fail(?:ed|ure)?|error|exception|assert(?:ion)?|expected|actual|panic|fatal|not found|cannot|timeout|denied)\b|\.[a-z]{1,6}:\d+/i.test(line))
+function diagnostics(output){
+  const lines=output.split('\n').map(line=>line.trim()).filter(Boolean)
+  const relevant=lines.filter(line=>/^[#ℹ] tests 0$|\b(?:fail(?:ed|ure)?|error|exception|assert(?:ion)?|expected|actual|panic|fatal|not found|cannot|timeout|denied)\b|\.[a-z]{1,6}:\d+/i.test(line))
   return [...new Set(relevant.length?relevant:lines.slice(-8))].slice(-30).join('\n').slice(0,3500)
 }
 
@@ -102,11 +102,20 @@ async function executeTest(ctx,root,sessionId,item,signal){
     const spec=shell.resolve({command:item.command,workdir,timeoutMs:300000,onExpiry:'kill',stdoutMaxBytes:16000,signal,env:{CI:'true',NODE_ENV:'test',npm_config_offline:'true',GOPROXY:'off',COREPACK_ENABLE_NETWORK:'0',YARN_ENABLE_NETWORK:'0',COMPOSER_DISABLE_NETWORK:'1'},...(policy?{sandboxPolicy:policy}:{})})
     const result=await (await shell.execute(spec)).result()
     signal.throwIfAborted()
-    const output=(result.stderr?.text??'')+'\n'+(result.stdout?.text??'')
-    const unavailable=/missing script:.*test|no tests (?:found|executed|collected)|collected 0 items|(?:^|\n)# tests 0(?:\r?\n|$)|no module named ['"]?pytest|could not open input file:|module lookup disabled by GOPROXY|cannot access.*offline mode|no matching package named.*found/i.test(output)
+    const output=redact((result.stderr?.text??'')+'\n'+(result.stdout?.text??''))
+    // Node's TAP (#) and spec (ℹ) reporters both exit successfully on an empty suite.
+    const emptySuite=/^[#ℹ] tests 0$/m.test(output)
+    const missingSummary=item.runner==='node'&&result.exitCode===0&&!/^[#ℹ] tests \d+$/m.test(output)
+    const unavailable=emptySuite||missingSummary||/missing script:.*test|no tests (?:found|executed|collected)|collected 0 items|no module named ['"]?pytest|could not open input file:|module lookup disabled by GOPROXY|cannot access.*offline mode|no matching package named.*found/i.test(output)
     const incomplete=unavailable||result.timedOut||result.aborted||result.signal||result.sandbox?.denied||result.sandbox?.runnerFailed||!Number.isSafeInteger(result.exitCode)||[126,127].includes(result.exitCode)
     const status=incomplete?'unknown':result.exitCode===0?'pass':'fail'
-    return summary(status,{exitCode:result.exitCode,...(status==='pass'?{}:{diagnostics:diagnostics(result),reason:result.timedOut?'Test deadline expired.':result.sandbox?.denied?'Harness sandbox denied the test command.':incomplete?'Test runner did not complete successfully.':undefined})})
+    if(status==='pass')return summary(status,{exitCode:result.exitCode})
+    const reason=result.timedOut?'Test deadline expired.'
+      :result.sandbox?.denied?'Harness sandbox denied the test command.'
+      :emptySuite?'No tests were discovered.'
+      :missingSummary?'Node did not report a test count.'
+      :incomplete?'Test runner did not complete successfully.':undefined
+    return summary(status,{exitCode:result.exitCode,diagnostics:diagnostics(output),reason})
   }catch(error){
     signal.throwIfAborted();return summary('unknown',{reason:'The test runner could not be started or observed.'})
   }

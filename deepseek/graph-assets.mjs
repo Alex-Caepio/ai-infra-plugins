@@ -25,6 +25,7 @@ export function stageGraphAssets(web, {codex = false} = {}) {
     copyFileSync(join(source, 'graph-ui', file), join(web, file))
   }
   const html = readFileSync(join(web, 'index.html'), 'utf8')
+    .replace('<html ', codex ? '<html data-chat-access="read-only" ' : '<html ')
     .replace(/(src|href)="\//g, '$1="./')
     .replace('</head>', '  <link rel="stylesheet" href="./embed.css">\n</head>')
     .replace('src="./boot.js"', 'src="./embed.js"')

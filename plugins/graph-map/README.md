@@ -39,7 +39,7 @@ The prebuilt Linux x86-64 binary lives at `./bin/graph-map`.
 - **Claude Code**: Uses `.claude-plugin/plugin.json`, `.mcp.json` (`${CLAUDE_PLUGIN_ROOT}/bin/graph-map mcp`), `skills/`, and `commands/`.
 - **Codex CLI**: Uses `.codex-plugin/plugin.json`, `.codex-mcp.json` (`"command": "./bin/graph-map"`, `"cwd": "."`), and `skills/`.
 
-> **Note for MCP callers**: Because Codex starts MCP servers with `cwd` inside the cached plugin directory, always pass `project: "<repository-root>"` to `graph_*` MCP tools (or set `project` explicitly in arguments). Calling MCP tools from inside a plugin directory without `project` is rejected by design so it never inspects the plugin cache or an ancestor directory accidentally.
+> Pass the absolute path of the Git checkout as `project` to `graph_*` MCP tools. A checkout that publishes a marketplace is supported when selected explicitly by its root path. Graph Map rejects plugin caches, installed plugin directories and implicit project selection from a plugin directory.
 
 ## CLI Usage
 

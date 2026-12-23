@@ -54,17 +54,18 @@ impl Engine {
     ) -> Result<(String, PathBuf)> {
         let trimmed = explicit_project.map(str::trim).filter(|s| !s.is_empty());
         let cwd = std::env::current_dir().ok();
-        let cwd_is_plugin = cwd.as_deref().is_some_and(looks_like_plugin_cache);
         if guard_plugin_cwd {
             if let Some(raw) = trimmed {
-                if cwd_is_plugin && Path::new(raw).is_relative() {
+                if Path::new(raw).is_relative()
+                    && cwd.as_deref().is_some_and(|path| looks_like_plugin_cache(path, false))
+                {
                     return Err(GraphError::invalid(
                         "Pass `project` (absolute repository directory path); the server process cwd is inside the plugin cache.",
                     ));
                 }
             } else {
                 let effective_default = session_default.or(cwd.as_deref());
-                if effective_default.is_some_and(looks_like_plugin_cache) {
+                if effective_default.is_some_and(|path| looks_like_plugin_cache(path, false)) {
                     return Err(GraphError::invalid(
                         "Pass `project` (repository directory path); the server process cwd is inside the plugin cache.",
                     ));
@@ -80,7 +81,7 @@ impl Engine {
                 })?,
             },
         };
-        if guard_plugin_cwd && looks_like_plugin_cache(&candidate) {
+        if guard_plugin_cwd && looks_like_plugin_cache(&candidate, trimmed.is_some()) {
             return Err(GraphError::invalid(
                 "Pass `project` (repository directory path); target resolves inside a plugin directory.",
             ));
@@ -179,10 +180,15 @@ impl Engine {
     }
 }
 
-fn has_plugin_markers(dir: &Path) -> bool {
+fn has_plugin_markers(dir: &Path, explicit_root: bool) -> bool {
     let norm = dir.to_string_lossy().replace('\\', "/");
     let has_bin = dir.join("bin").join("graph-map").is_file()
         || dir.join("bin").join("graph-map.exe").is_file();
+    // A Git checkout can itself publish a marketplace. Only the explicitly
+    // selected checkout gets this exception, never a cache or plugin manifest.
+    let marketplace = dir.join(".claude-plugin/marketplace.json").is_file()
+        || dir.join(".agents/plugins/marketplace.json").is_file();
+    let checkout = || dir.join(".git/HEAD").is_file() || dir.join(".git").is_file();
     norm.contains("/.codex/plugins/cache/")
         || norm.ends_with("/.codex/plugins/cache")
         || norm.contains("/.claude/plugins/cache/")
@@ -193,17 +199,16 @@ fn has_plugin_markers(dir: &Path) -> bool {
         || dir.join(".claude-plugin").join("plugin.json").is_file()
         || dir.join(".antigravity-plugin").join("plugin.json").is_file()
         || dir.join(".gemini-plugin").join("plugin.json").is_file()
-        || dir.join(".claude-plugin").join("marketplace.json").is_file()
-        || dir.join(".agents").join("plugins").join("marketplace.json").is_file()
+        || (marketplace && !(explicit_root && checkout()))
         || (dir.join("plugin.json").is_file() && (dir.join("mcp_config.json").is_file() || has_bin))
         || ((dir.join(".mcp.json").is_file() || dir.join("mcp_config.json").is_file()) && has_bin)
 }
 
-fn looks_like_plugin_cache(path: &Path) -> bool {
+fn looks_like_plugin_cache(path: &Path, explicit: bool) -> bool {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for check in [path, resolved.as_path()] {
         for anc in check.ancestors().take(4) {
-            if has_plugin_markers(anc) {
+            if has_plugin_markers(anc, explicit && path.is_absolute() && anc == check) {
                 return true;
             }
         }

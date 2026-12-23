@@ -10,6 +10,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createCodexEvents, descriptorPath, safeHook } from '../events.mjs'
+import { trajectory } from '../context.mjs'
 import { readTrajectoryActions } from '../../deepseek/graph-ui/trajectory.mjs'
 import { readAgentSteps } from '../../deepseek/graph-ui/agent-steps.mjs'
 import { toolOutcome } from '../../deepseek/graph-ui/agent-report.mjs'
@@ -279,4 +280,39 @@ test('Thread import is project bound, filters payloads and does not replay earli
   await delay(200)
   stop()
   assert.equal(emitted.length,0)
+})
+
+test('import appends only unseen completed turns, even after a hook or restart, without replaying history',async t=>{
+  const {events,root,options,record,emit,emitted}=fixture(t)
+  await record('UserPromptSubmit')
+  await record('Stop')
+  const saved=await events.sessionQuery.listEvents('thread-1')
+  emitted.length=0
+  const other=createCodexEvents(options)
+  t.after(()=>other.close())
+  other.watch(emit)
+  const finished=n=>({id:'turn-'+n,status:'completed',startedAt:1700000000+n*10,completedAt:1700000005+n*10,
+    items:[{id:'call-'+n,type:'commandExecution',command:'node --test',exitCode:0}]})
+  const thread={cwd:root,id:'thread-1',turns:[finished(1),finished(2),finished(2),{...finished(3),status:'inProgress'}]}
+  assert.equal(events.importThread(thread),1)
+  thread.turns[3]=finished(3)
+  assert.equal(other.importThread(thread),1)
+  assert.equal(events.importThread(thread),0)
+  const rows=await events.sessionQuery.listEvents(thread.id)
+  assert.deepEqual(rows.slice(0,saved.length),saved)
+  assert.deepEqual(rows.filter(row=>row.type==='turn/start').map(row=>row.data.turnId),['turn-1','turn-2','turn-3'])
+  assert.deepEqual((await trajectory(events,thread.id,root)).actions.map(a=>[a.callId,a.turn]),[['call-2',2],['call-3',3]])
+  await delay(250)
+  assert.deepEqual(emitted,[])
+})
+
+test('import during a live turn does not interrupt or duplicate the running task',async t=>{
+  const {events,root,record}=fixture(t)
+  await record('UserPromptSubmit')
+  const thread={cwd:root,id:'thread-1',turns:[{id:'earlier',status:'completed',startedAt:10,completedAt:20,items:[]}]}
+  const live=events.session(thread.id)
+  assert.equal(events.importThread(thread),0)
+  assert.deepEqual(events.session(thread.id),live)
+  await record('Stop')
+  assert.equal(events.importThread(thread),1)
 })

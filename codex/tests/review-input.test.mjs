@@ -1,0 +1,116 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createContext } from '../context.mjs'
+import { createCodexEvents, safeHook } from '../events.mjs'
+import { installNative } from '../native.mjs'
+import { createCodeReview } from '../../deepseek/graph-ui/review-host.mjs'
+import { createReviewTaskManager } from '../../deepseek/graph-ui/review-task.mjs'
+
+// Keep the real event log, snapshots, task manager and cache. Stub only
+// the external Codex process and the model's independent review verdict.
+async function appServer() {
+  const {createInterface}=await import('node:readline')
+  const {readFileSync}=await import('node:fs')
+  const send=message=>console.log(JSON.stringify(message))
+  createInterface({input:process.stdin}).on('line',line=>{
+    const {id,method,params}=JSON.parse(line)
+    if (id===undefined) return
+    const {turnId,prompt,model}=JSON.parse(readFileSync(process.env.REVIEW_INPUT,'utf8'))
+    const respond=result=>send({id,result})
+    if(method==='thread/read')return respond({thread:{id:params.threadId,cwd:process.cwd()}})
+    if(method==='thread/turns/list'){
+      const turn=(id,text)=>({id,items:[{type:'userMessage',content:[{type:'text',text}]}]})
+      return respond({data:[turn('later','Unrelated task'),turn(turnId,prompt)]})
+    }
+    if(method==='thread/start')return respond({
+      thread:{id:crypto.randomUUID(),cwd:process.cwd(),ephemeral:params.ephemeral},
+      model,modelProvider:'test',approvalPolicy:'never',sandbox:{type:'readOnly',networkAccess:false},
+      isolatedDynamicTools:params.isolatedDynamicTools,
+    })
+    if(method==='turn/start'){
+      const turn={id:crypto.randomUUID(),status:'completed'}
+      respond({turn})
+      return send({method:'turn/completed',params:{threadId:params.threadId,turn}})
+    }
+    respond({})
+  })
+}
+
+async function fixture(t) {
+  const dir=await mkdtemp(join(tmpdir(),'codex-review-input-')),root=join(dir,'project')
+  await mkdir(root)
+  const file=join(root,'calc.js'),input=join(dir,'input.json')
+  const before='function round(x) { return x }\n'
+  await writeFile(file,before)
+  const git=(...args)=>execFileSync('git',args,{cwd:root})
+  git('init','-q');git('add','.')
+  git('-c','user.name=Test','-c','user.email=test@example.com','commit','-qm','Initial')
+  const events=createCodexEvents({root,stateDirectory:join(dir,'state')})
+  const {ctx,emit,close}=createContext(root,events)
+  const native=installNative(ctx,{root,events,emit,command:process.execPath,env:{REVIEW_INPUT:input},
+    args:['--input-type=module','-e','await ('+appServer.toString()+')()']})
+  const calls=[]
+  const reviewTasks=createReviewTaskManager(ctx)
+  const project={root,id:'abcdef1234567890'}
+  const service=createCodeReview({ctx,reviewTasks,directory:join(dir,'review'),
+    binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),
+    nativeReview:{async run({evidence,role}){
+      calls.push({requirements:evidence.requirements,role})
+      return {complete:true,childSessionId:randomUUID()}
+    }}})
+  t.after(async()=>{await service.dispose();await native.close();await close();events.close();await rm(dir,{recursive:true,force:true})})
+  const signal=AbortSignal.timeout(60000)
+  async function cycle(prompt,model,storedText=prompt){
+    calls.length=0
+    const id=randomUUID(),turnId=randomUUID()
+    await writeFile(input,JSON.stringify({turnId,prompt:storedText,model}))
+    const hook=hook_event_name=>events.record(safeHook({cwd:root,session_id:id,turn_id:turnId,hook_event_name,prompt},root))
+    await hook('UserPromptSubmit')
+    const call=body=>service.handle(project,id,body,signal)
+    await call({action:'settings',capture:true,models:true,limit:1})
+    await writeFile(file,before)
+    await service.beginTask(project,id,1,signal)
+    await writeFile(file,'function round(x) { return Math.round(x) }\n')
+    await service.checkpointTask(project,id,1,signal)
+    await hook('Stop')
+    const [turn]=(await events.sessionQuery.observeSession(id)).projections.values.turnOutline
+    const task={session_id:id,turn_seq:turn.seq,turn_number:turn.turn,prompt:turn.prompt,status:'completed'}
+    await service.finishTask(project,task,{steps:[],evals:[],scenarios:[]},signal)
+    const [snapshot]=(await call({action:'history'})).history
+    let review
+    do {
+      signal.throwIfAborted()
+      await new Promise(resolve=>setTimeout(resolve,10))
+      review=await call({action:'restore',id:snapshot.id})
+    } while(review.automation?.activeCycle)
+    assert.ok(!JSON.stringify([review.task,events.sessions(),await events.sessionQuery.listEvents(id)]).includes(prompt))
+    return {calls:[...calls],result:review.automation}
+  }
+  return cycle
+}
+
+test('automatic Codex review loads only the matching requirement and caches by actual model and requirement',async t=>{
+  const cycle=await fixture(t)
+  const up='Round half up',down='Round half down'
+  const first=await cycle(up,'model-a')
+  assert.ok(first.calls.some(call=>call.role==='requirements'))
+  assert.ok(first.calls.every(call=>call.requirements===up),JSON.stringify(first.calls))
+  assert.equal((await cycle(up,'model-a')).calls.length,0)
+  const changed=await cycle(down,'model-a')
+  assert.ok(changed.calls.length>0&&changed.calls.every(call=>call.requirements===down))
+  assert.ok((await cycle(down,'model-b')).calls.length>0)
+  for(let i=0;i<2;i++)assert.ok((await cycle(down,undefined)).calls.length>0)
+})
+
+test('mismatched Codex history cannot supply a different requirement or a clean cached verdict',async t=>{
+  const cycle=await fixture(t)
+  const {calls,result}=await cycle('Round up','model-a','Round down')
+  assert.ok(calls.length>0&&calls.every(call=>!call.requirements))
+  assert.equal(result.status,'partial')
+  assert.match(result.error,/requirements/i)
+})

@@ -32,7 +32,8 @@ export function installNative(ctx,{root,events,emit,...options}) {
   const control = (...signals) => AbortSignal.any([lifetime.signal,...signals.filter(Boolean)])
   const agent = id => {
     const session = events.session(id)
-    if (session) return {id,status:session.status,session:{id,header:{cwd:root,agentPreset:session.agentPreset}}}
+    if (session) return {id,status:session.status,model:{current:()=>chats.get(id)?.selection},
+      session:{id,header:{cwd:root,agentPreset:session.agentPreset}}}
   }
   ctx.provide('agents',{get:agent})
   ctx.provide('agentPresets',{async register(preset){
@@ -40,6 +41,21 @@ export function installNative(ctx,{root,events,emit,...options}) {
     return () => presets.delete(preset.id)
   }})
   ctx.provide('agentDefaultModel',{currentSelection:()=>({provider:'codex',model:'default'})})
+  ctx.provide('codexReview',{
+    async requirements(task,signal) {
+      const source=events.sessionQuery.reviewTurn(task.session_id,task.turn_seq)
+      if (!source) return
+      const chat=chats.get(task.session_id)
+      const local=chat?.messages.find(item=>item.role==='user' && source.matches(item.text))
+      if (local) return local.text.trim()
+      const {turns}=await server.read(source.threadId,{turnId:source.turnId,signal:control(signal)})
+      for (const item of turns[0]?.items??[]) {
+        if (item.type!=='userMessage') continue
+        const prompt=textOf(item.content)
+        if (source.matches(prompt)) return prompt.trim()
+      }
+    },
+  })
   ctx.provide('llm',{async prepareCall(_config,signal){
     return {config:{},async *stream({system,messages,signal:requestSignal}) {
       const active = control(signal,requestSignal)
@@ -57,10 +73,16 @@ export function installNative(ctx,{root,events,emit,...options}) {
     if (realpathSync(cwd) !== root) throw new Error('This assignment belongs to a different project.')
     const {tools,instructions} = agentPreset ? assignment(ctx,presets.get(agentPreset))
       : {tools:new Map(),instructions:'Answer the Graph Map question using the provided evidence. You have read-only access.'}
-    const thread = await server.start({isolated,instructions,tools:[...tools.values()],signal})
+    // Pin reviewer children to the resolved model of this particular cycle.
+    const parentSelection=chats.get(parentSessionId)?.selection
+    const thread = await server.start({isolated,instructions,tools:[...tools.values()],signal,model:parentSelection?.model})
+    if (parentSelection && (parentSelection.model!==thread.selection?.model || parentSelection.provider!==thread.selection?.provider)) {
+      server.release(thread.id)
+      throw new Error('Codex did not select the assigned review model.')
+    }
     const sessionId = id ?? thread.id
     events.ensureSession(sessionId,{agentPreset,parentSessionId,title,threadId:thread.id})
-    const entry = {sessionId,threadId:thread.id,agentPreset,tools,messages:[],status:'idle'}
+    const entry = {sessionId,threadId:thread.id,selection:thread.selection,agentPreset,tools,messages:[],status:'idle'}
     if (!isolated) chats.set(sessionId,entry)
     return entry
   }
@@ -68,6 +90,7 @@ export function installNative(ctx,{root,events,emit,...options}) {
   async function turn(entry,prompt,signal) {
     const {sessionId,threadId,tools} = entry
     const base = {cwd:root,session_id:sessionId,turn_id:randomUUID()}
+    let remoteTurnId
     const record = (hook_event_name,extra) => events.record({...base,hook_event_name,...extra},emit)
     entry.status = 'running'
     entry.error = undefined
@@ -88,7 +111,7 @@ export function installNative(ctx,{root,events,emit,...options}) {
       await record('UserPromptSubmit',{prompt})
       signal.throwIfAborted()
       await record('PreModelRequest',{model:'codex'})
-      const {text,usage} = await server.run(threadId,{prompt,signal,tools,invoke})
+      const {text,usage} = await server.run(threadId,{prompt,signal,tools,invoke,onStarted:id=>{remoteTurnId=id}})
       signal.throwIfAborted()
       await record('PostModelRequest',{status:'completed',model:'codex',
         token_usage:{input_tokens:usage?.inputTokens,output_tokens:usage?.outputTokens}})
@@ -101,7 +124,7 @@ export function installNative(ctx,{root,events,emit,...options}) {
       throw error
     } finally {
       if (entry.agentPreset === reviewTaskPreset) server.release(threadId)
-      await record(signal.aborted?'Interrupt':'Stop',{status:entry.status})
+      await record(signal.aborted?'Interrupt':'Stop',{status:entry.status,remoteTurnId})
     }
   }
   function track(work) {

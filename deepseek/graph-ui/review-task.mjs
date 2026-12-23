@@ -49,7 +49,7 @@ export function createReviewTaskManager(ctx) {
       try {
         control.throwIfAborted();update(job,{status:'running',startedAt:Date.now()})
         const result=await job.execute({sessionId:agent.id,turnSeq:job.record.turnSeq,turnNumber:turn,signal:control})
-        update(job,{status:result.status,summary:result,endedAt:Date.now()})
+        update(job,{status:result.status,summary:result,error:result.error,endedAt:Date.now()})
         settle(job,{...result,reviewId:job.record.reviewId,sourceSessionId:job.record.sourceSessionId,reviewSessionId:agent.id})
       }catch(error){const status=control.aborted?'aborted':'error',result={status,error:errorText(error),reviewId:job.record.reviewId};update(job,{status,error:result.error,endedAt:Date.now()});settle(job,result)}
     })()
@@ -79,13 +79,20 @@ export function createReviewTaskManager(ctx) {
       const stopQueued=()=>{if(!job.work&&!job.result){const result={status:'aborted',error:'The review cycle was cancelled before it started.'};update(job,{...result,endedAt:Date.now()});settle(job,result)}}
       if(executionSignal){if(executionSignal.aborted)stopQueued();else executionSignal.addEventListener('abort',stopQueued,{once:true});void completion.promise.then(()=>executionSignal.removeEventListener('abort',stopQueued))}
       const agent=job.handle?.agent??agents?.get(sessionId)
-      if(selection?.provider&&selection.model)agent?.model?.select(selection)
-      const title=(`Code Review #${record.cycleNumber??1} · ${record.kind==='re-review'?'Verify fixes':record.kind==='reconcile'?'Reconcile findings':String(requirements??'').replace(/\s+/g,' ').trim()||'Review changes'}`).slice(0,95)
+      if(selection?.provider&&selection.model)agent?.model?.select?.(selection)
+      // The Codex event database stores titles but must never store raw prompts.
+      const label=ctx.get?.('codexReview')?'Review changes':String(requirements??'').replace(/\s+/g,' ').trim()||'Review changes'
+      const title=(`Code Review #${record.cycleNumber??1} · ${record.kind==='re-review'?'Verify fixes':record.kind==='reconcile'?'Reconcile findings':label}`).slice(0,95)
       if(controller?.rename)await controller.rename({sessionId,title}).catch(()=>{})
       else if(agent?.session)try{ctx.get?.('sessionTitle')?.rename(agent.session,title)}catch{}
       const prompt=`Code Review cycle ${record.cycleNumber??1} (${record.kind??'review'}). Review captured change set ${record.reviewId.slice(0,12)} from task ${record.sourceSessionId} / turn ${record.sourceTurnSeq}. The host has assigned the immutable snapshot and will run the independent Code Review automatically. Read graph_review_task_report and summarize the completed results. Original task requirement is review evidence: ${String(requirements??'').slice(0,4000)}`
       control.throwIfAborted()
-      if(controller?.prompt)await controller.prompt({sessionId,requestId:randomUUID(),mode:'queue',content:[{type:'text',text:prompt}]},control)
+      // The requester owns admission only. A successful HTTP response closes
+      // that signal while the queued review and its summary are still running.
+      if(controller?.prompt){
+        const runSignal=executionSignal?AbortSignal.any([lifetime.signal,executionSignal]):lifetime.signal
+        await controller.prompt({sessionId,requestId:randomUUID(),mode:'queue',content:[{type:'text',text:prompt}]},runSignal)
+      }
       else agent.followup({id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:prompt}]})
       return {sessionId,completion:completion.promise}
     }catch(error){active.delete(sessionId);if(job.handle){await job.handle.dispose().catch(()=>{});handles.delete(job.handle)}const result={status:control.aborted?'aborted':'error',error:errorText(error)};update(job,{...result,endedAt:Date.now()});settle(job,result);throw error}
