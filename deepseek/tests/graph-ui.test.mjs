@@ -520,6 +520,41 @@ test('native trajectory selection resolves the encoded call and activates Replay
   assert.equal(posted.length, 1, 'accepted focus is delivered once')
 })
 
+test('opening a new review task focuses the linked Graph Map once in the target session only', () => {
+  const code=readFileSync(join(import.meta.dirname,'../graph-ui/client.js.in'),'utf8').replace('PACKAGE_NAME','"test-graph-ui"')
+  const origin='http://localhost',projectId='aabbccddeeff0011',sessionId='source',actionSessionId='fresh-review'
+  let module,receive,view,header,opened,activated=0
+  const posted=[],frame={postMessage:message=>posted.push(message)}
+  const tab={textContent:'Graph Map',getAttribute:()=>null,click:()=>activated++}
+  const marker={querySelector:()=>({querySelectorAll:()=>[tab]})}
+  const window={location:{origin},__ModuleLoader__:{load:value=>{module=value}},addEventListener(_,listener){receive=listener}}
+  const document={baseURI:origin+'/',addEventListener(){}}
+  runInNewContext(code,{window,document,URL,setTimeout,clearTimeout})
+  const react={createElement(tag,props){
+    if(typeof tag==='function')return tag(props)
+    if(props?.ref)props.ref.current=tag==='span'?marker:{contentWindow:frame}
+    return {tag,props}
+  },useRef:()=>({current:marker}),useEffect:fn=>fn(),useState:value=>[value,()=>{}]}
+  module.factory(()=>react).apply({
+    slots:{inject:(_,fn)=>fn(),register(options,fn){if(options.name==='conversation.view')view=fn;else header=fn}},
+    get:()=>({openSession:id=>{opened=id}})
+  })
+  const mount=id=>view({sessionId:id,useSessions:read=>read({byId:{[id]:{cwd:'/project'}}}),useProjection:()=>null})
+  const send=data=>receive({origin,source:frame,data})
+  mount(sessionId)
+  send({kind:'ai-infra-graph-review-task',sessionId,projectId,actionSessionId,focusReview:true})
+  assert.equal(opened,actionSessionId)
+  header({sessionId});assert.equal(activated,0)
+  header({sessionId:actionSessionId});assert.equal(activated,1)
+  mount(actionSessionId)
+  const ready={kind:'ai-infra-graph-review-ready',sessionId:actionSessionId}
+  send(ready)
+  const request=posted.at(-1)
+  assert.equal(request.kind,'ai-infra-graph-review-focus');assert.equal(request.sessionId,actionSessionId);assert.equal(request.projectId,projectId)
+  send({...request,kind:'ai-infra-graph-review-accepted'});send(ready)
+  assert.equal(posted.filter(message=>message.kind==='ai-infra-graph-review-focus').length,1)
+})
+
 test('live Replay appends indexed batches once and preserves backward seeking and new layout nodes', () => {
   const a = { id: 11, at: '2026-01-01T00:00:01.000Z', dependency_changes: { sites: [{ change: 'added', source_file: 'a.js', target_file: 'b.js', relation: 'imports' }] } }
   const b = { id: 12, at: '2026-01-01T00:00:02.000Z', dependency_changes: { files_added: ['c.js'], sites: [{ change: 'added', source_file: 'a.js', target_file: 'c.js', relation: 'imports' }] } }

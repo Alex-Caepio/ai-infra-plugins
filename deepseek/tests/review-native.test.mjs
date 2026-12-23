@@ -29,3 +29,18 @@ test('one native reviewer consumes every source fragment and synthesizes all pag
   assert.equal(pages.result().complete,true)
   assert.ok(updates.some(value=>value.callId==='context-1'))
 })
+
+test('peer review keeps the native assignment open until every required finding has a valid assessment',()=>{
+  const evidence={path:'a.js',diff:[],dependencyContext:{stats:{},phases:[],sources:[]}}
+  const pages=createReviewPages(evidence,5000,item=>item.findingId==='a'||item.findingId==='b'?{accepted:true,findingId:item.findingId}:{accepted:false},()=>{},
+    {phase:'peer',assignment:'logic',records:[{type:'review-finding',finding:{id:'a'}},{type:'review-finding',finding:{id:'b'}}],requiredIds:['a','b']})
+  const page=pages.context('read')
+  const report=pages.report(page.page,{observations:['checked evidence'],assessments:[{findingId:'a'}]},'report')
+  assert.equal(report.complete,false);assert.equal(report.remaining,1)
+  const missing=pages.context('missing')
+  assert.equal(missing.stage,'assessment-completion');assert.equal(missing.records[0].findingId,'b')
+  assert.equal(pages.finding({findingId:'unassigned'},'vote').accepted,false)
+  assert.equal(pages.finding({findingId:'b'},'vote').accepted,true)
+  assert.equal(pages.report(missing.page,{observations:['all assessed'],assessments:[]},'done').complete,true)
+  assert.equal(pages.result().complete,true)
+})
