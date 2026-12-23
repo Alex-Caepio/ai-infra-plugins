@@ -669,17 +669,39 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if(selected){if(ref)side.value=ref.side;await selectFile(selected,true);if(ref)await focusLine(ref.path,{side:ref.side,line:ref.line})}
     else{currentDetail=undefined;detail.replaceChildren();await renderFinalReport(detail)}
   }
+  function renderValidation(content,validation,title='Post-fix tests & evals'){
+    if(!validation)return
+    const section=el('section','review-automation-panel');section.append(el('strong','',title),badge(validation.status,validation.status==='pass'?'added':validation.status==='fail'?'finding':'affected'))
+    if(validation.error)section.append(el('p','review-muted',validation.error))
+    if(validation.testStatus==='not-configured')section.append(el('small','review-muted','No test suite discovered in the affected project modules.'))
+    else section.append(el('small','review-muted',`${(validation.tests??[]).filter(test=>test.status==='pass').length} / ${(validation.tests??[]).length} test runs passed`))
+    for(const test of validation.tests??[]){
+      const row=el('div','review-report-original');row.append(el('strong','',test.command),badge(test.status,test.status==='pass'?'added':test.status==='fail'?'finding':'affected'),el('small','review-muted',`${test.workdir} · ${Math.round((test.durationMs??0)/1000)} s${test.exitCode==null?'':' · exit '+test.exitCode}`))
+      if(test.reason)row.append(el('small','review-muted',test.reason))
+      if(test.diagnostics){const detail=el('details','review-report-audit');detail.append(el('summary','','Test diagnostics'),el('pre','review-muted',test.diagnostics));row.append(detail)}
+      section.append(row)
+    }
+    for(const evaluation of validation.evals??[]){const row=el('div','review-report-original');row.append(el('strong','',evaluation.title),badge(evaluation.status,evaluation.status==='pass'?'added':evaluation.status==='fail'?'finding':'affected'),el('small','review-muted',evaluation.summary));section.append(row)}
+    for(const scenario of validation.scenarios??[]){
+      const detail=el('details','review-report-audit');detail.append(el('summary','',`Scenario ${scenario.id} · ${scenario.status}`))
+      for(const check of scenario.checks??[])detail.append(el('p','review-muted',`${check.title} · ${check.status} · ${check.summary}`))
+      section.append(detail)
+    }
+    content.append(section)
+  }
   function renderRepair(content,repair,full=false) {
     if(!repair||repair.status==='idle')return
     const section=el('section','review-repair-panel')
     section.append(el('strong','','Fix & re-review'),badge(repair.status,repair.status==='completed'?'added':'finding'),el('small','review-muted',repair.phase??''))
     if(repair.error)section.append(el('p','review-muted',repair.error))
+    if(repair.phase==='validating'&&repair.validationProgress){const check=repair.validationProgress;section.append(el('small','review-muted',`${check.completed} / ${check.planned} tests · ${check.current?.command??'Evaluating source'}`))}
     if(repair.pendingConfirmed!=null){
       section.append(el('p','',`${repair.verifiedConfirmed??0} verified fixed · ${repair.pendingConfirmed} confirmed findings remaining`))
       if(repair.rounds?.length){
         const history=el('details','review-report-audit');history.open=true;history.append(el('summary','','Automatic fix cycles'))
         for(const round of repair.rounds){
           const row=el('div','review-report-original');row.append(el('strong','',`Repair ${round.number}`),badge(round.status,round.status==='completed'?'added':'finding'),el('small','review-muted',`${round.verified} verified · ${round.newConfirmed} newly confirmed · ${round.remaining} remaining`))
+          if(round.validation)row.append(el('small','review-muted',`Tests & evals · ${round.validation.status} · ${round.validation.tests} test runs`))
           if(round.reReviewTask?.reviewSessionId&&round.reReviewTask.reviewSessionId!==sessionId)row.append(action('Open re-review task',()=>openReviewTask(round.reReviewTask.reviewSessionId),'review-link'))
           if(round.repairReviewId)row.append(action('Repair diff',run(()=>openReviewSnapshot(round.repairReviewId)),'review-link'))
           if(round.error)row.append(el('small','review-muted',round.error))
@@ -689,6 +711,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
       }
       if(full&&repair.pendingIssues?.length){const pending=el('details','review-report-audit');pending.append(el('summary','','Remaining confirmed findings'));for(const issue of repair.pendingIssues)pending.append(el('p','review-muted',issue.path+' · '+issue.title));section.append(pending)}
     }
+    if(repair.validation&&repair.validation.fingerprint!==review.repairValidation?.fingerprint)renderValidation(section,repair.validation,review.repairValidation?`Latest repair #${repair.number} tests & evals`:'Post-fix tests & evals')
     if(repair.fixer){
       const row=el('div','review-context-run');row.append(badge('Native Fixer','reviewer'),badge(repair.fixer.status,repair.fixer.status==='completed'?'added':'finding'))
       if(repair.fixer.pagesRead!=null)row.append(el('small','review-muted',repair.fixer.pagesRead+' / '+repair.fixer.totalPages+' evidence pages · '+(repair.fixer.plannedFiles??0)+' staged files'))
@@ -743,6 +766,8 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const report=data.report,candidates=new Map((report.candidates??[]).map(finding=>[finding.id,finding]))
     const lines=['# Code Review','',`Review ${report.status} · ${report.recommendation.replaceAll('-',' ')}`,`Reviewed ${report.coverage.reviewedFiles}/${report.coverage.totalFiles} changed files · ${report.coverage.roles.join(', ')}`,'']
     if(report.counts)lines.push(...Object.entries(report.counts).map(([label,count])=>`- ${label}: ${count}`),'')
+    const validation=review.repairValidation??data.repair?.validation
+    if(validation){lines.push('## Post-fix tests & evals','',`Validation: ${validation.status} · Tests: ${validation.testStatus}`,'',...(validation.tests??[]).map(test=>`- ${test.workdir} · ${test.command}: ${test.status}${test.exitCode==null?'':' (exit '+test.exitCode+')'}`),...(validation.evals??[]).map(check=>`- ${check.title}: ${check.status} — ${check.summary}`),...(validation.scenarios??[]).map(scenario=>`- Scenario ${scenario.id}: ${scenario.status}`),'')}
     for(const group of report.groups??[]) {
       const finding=candidates.get(group.primary);if(!finding)continue
       lines.push(`## ${finding.title} (${group.status}, ${finding.severity})`,'',`${finding.path}:${finding.line} (${finding.side}) · ${group.state}`,finding.explanation,`Reviewers: ${group.roles.join(', ')}`,'')
@@ -783,6 +808,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
         controls.append(fix)
       }
       if(controls.childElementCount)content.append(controls)
+      if(review.repairValidation)renderValidation(content,review.repairValidation)
       if(!reportSelection&&data.automation)renderAutomation(content,data.automation)
       if(!reportSelection&&data.repair)renderRepair(content,data.repair,true)
       if (!report) content.append(el('p','review-muted','Run AI review on a changed file to generate the report.'))
@@ -869,6 +895,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if (file.job?.canCancel) tools.append(action('Cancel review',run(async()=>{ await call('cancel-reviewers',{path:file.path}); message('Stopping native reviewers…') })))
     content.append(tools)
     if(selectedRecord.risk){const risk=selectedRecord.risk;content.append(el('small','review-muted',`${risk.risk} risk · ${risk.reasons.join(' · ')} · recommended: ${risk.roles.join(', ')}`))}
+    if(review.repairValidation)renderValidation(content,review.repairValidation)
     if(review.automation)renderAutomation(content,review.automation)
     content.append(el('small','review-muted','Native reviewers report findings live. Peer reviewers and a coordinator then verify evidence, reconcile duplicates and resolve disagreements.'))
     const execution=el('div','review-native-tree')

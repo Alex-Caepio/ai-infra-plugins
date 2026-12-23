@@ -40,7 +40,7 @@ export function dependencyFingerprint(review,file,rows) {
 
 export function reviewerFingerprint({evidence,role,selection}) {
   if(!evidence.dependencyCache?.key||!evidence.dependencyContext.stats.complete||!selection?.provider||!selection?.model)return null
-  return digest([VERSION,role,reviewInstructions(reviewers[role]),selection,evidence.dependencyCache.key,evidence.requirements,evidence.coverage,evidence.cycles,
+  return digest([VERSION,role,reviewInstructions(reviewers[role]),selection,evidence.dependencyCache.key,evidence.requirements,evidence.coverage,evidence.cycles,evidence.repairValidation?.fingerprint??null,
     (evidence.previousFindings??[]).map(({path,side,line,title,explanation,fix,verification,state,role,related})=>({path,side,line,title,explanation,fix,verification,state,role,related}))])
 }
 

@@ -194,3 +194,20 @@ test('unique edits without a reduction in confirmed findings stop the loop with 
   assert.equal(repair.status,'needs-review',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,1);assert.equal(repair.rounds.length,3)
   assert.match(repair.error,/did not reduce the confirmed finding backlog/i);assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 5}\n')
 })
+
+test('a failed post-fix test reaches reviewers and prevents a clean final repair without confirmed regressions',async t=>{
+  const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
+  await writeFile(join(root,'a.test.mjs'),'// Test fixture\n')
+  execFileSync('git',['add','a.test.mjs'],{cwd:root});execFileSync('git',['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','Track tests'],{cwd:root})
+  let runs=0,reviewedFailure=false
+  const shell={resolve:request=>request,async execute(request){assert.equal(request.command,'node --test');runs++;return {async result(){return {exitCode:1,stdout:{text:'Assertion failed'},stderr:{text:''}}}}}}
+  const nativeReview=fixtureNative({}),run=nativeReview.run
+  nativeReview.run=async args=>{if(args.evidence.repairValidation?.testStatus==='fail')reviewedFailure=true;return run(args)}
+  const service=createCodeReview({ctx:{get:key=>key==='shell'?shell:null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview,runtimeTraces:{},directory:join(directory,'state')})
+  t.after(()=>service.dispose())
+  const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
+  await service.handle(project,'session',{action:'reviewers',id:snapshot.id,path:'a.js',roles:['logic','architecture'],autoFix:true},signal)
+  const repair=await service.handle(project,'session',{action:'repair-report',id:snapshot.id},signal)
+  assert.equal(runs,1);assert.equal(reviewedFailure,true);assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,1)
+  assert.equal(repair.rounds.length,1);assert.equal(repair.status,'needs-review');assert.equal(repair.validation.testStatus,'fail');assert.match(repair.error,/tests or evals failed/)
+})

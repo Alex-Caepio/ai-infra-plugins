@@ -44,6 +44,7 @@ test('persistent cache keys include complete dependency evidence, role, model, r
   assert.ok(key);assert.notEqual(reviewerFingerprint({evidence:{...evidence,requirements:'Different'},role:'logic',selection}),key)
   assert.notEqual(reviewerFingerprint({evidence,role:'tests',selection}),key)
   assert.notEqual(reviewerFingerprint({evidence,role:'logic',selection:{...selection,model:'other'}}),key)
+  assert.notEqual(reviewerFingerprint({evidence:{...evidence,repairValidation:{fingerprint:'failed-test'}},role:'logic',selection}),reviewerFingerprint({evidence:{...evidence,repairValidation:{fingerprint:'passed-test'}},role:'logic',selection}))
   assert.equal(reviewerFingerprint({evidence:{...evidence,dependencyContext:{stats:{complete:false}}},role:'logic',selection}),null)
   await cache.put(db,'reviewer',key,{findings:[],complete:true});assert.deepEqual(await cache.get(db,'reviewer',key),{findings:[],complete:true});db.close()
 })
