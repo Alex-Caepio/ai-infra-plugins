@@ -8,7 +8,7 @@ import { createReviewTaskManager } from '../graph-ui/review-task.mjs'
 
 export const name='native-review-fixture'
 export const inject=['agents','subagents','agentPresets','llm','sessionQuery']
-export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
+export function apply(ctx,{directory,binary,root,verifyRepair=false,loopScenario=false}) {
   const project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
   const nativeReview=createNativeReviewers(ctx),reviewTasks=createReviewTaskManager(ctx), turnSeq=new Map(), steps=new Map(), responses=new Map(), fixStates=new Map(), toolsByChild={}, seenLive=[]
   let parent, snapshot, result
@@ -27,7 +27,8 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
       const peer=names.includes('graph_review_assessment'),fixer=names.includes('graph_fix_context')
       const repair=verifyRepair?await review.handle(project,parent,{action:'repair-report',id:snapshot.id},new AbortController().signal):null
       const verifying=repair?.verifiers?.some(run=>run.childSessionId===id)
-      const regression=repair?.phase==='regression-review'&&!peer&&!fixer
+      const reviewingPatch=repair?.phase==='regression-review'
+      const regression=reviewingPatch&&!peer&&!fixer,round=repair?.number??0
       let call
       if(fixer) {
         const state=fixStates.get(id)??'context',response=responses.get(id)
@@ -35,22 +36,22 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
         if(state==='context') {
           if(index===0||response?.nextPage)call=['graph_fix_context',{page:response?.nextPage??1}]
           else {call=['graph_fix_read',{path:'a.js',offset:0}];fixStates.set(id,'read')}
-        }else if(state==='read'){call=['graph_fix_edit',{path:'a.js',oldText:'return 2',newText:'return 1',issueIds}];fixStates.set(id,'edited')}
+        }else if(state==='read'){call=['graph_fix_edit',{path:'a.js',oldText:loopScenario&&round===2?'return 3':'return 2',newText:loopScenario&&round===1?'return 3':'return 1',issueIds}];fixStates.set(id,'edited')}
         else if(state==='edited'){call=['graph_fix_finish',{report:JSON.stringify({items:issueIds.map(id=>({id,status:'addressed',reason:'Restored return value.'})),summary:'Fixed confirmed return contract.'})}];fixStates.set(id,'finished')}
       } else if (!peer) {
         const data=await review.handle(project,parent,{action:'review-progress',id:regression?repair.repairReviewId:snapshot.id,path:'a.js'},new AbortController().signal)
         const role=data.contextRuns.find(run=>run.childSessionId===id)?.role
         const report=JSON.stringify({observations:['Examined actual source and changed line.'],findings:[]})
-        const finding=JSON.stringify({severity:'medium',confidence:'high',side:'after',line:1,title:role==='contracts'?'Return stayed identical':'Return changed · '+role,explanation:role==='contracts'?'The return value did not change.':'The changed return value changes behavior.'})
-        call=(regression?[['graph_review_context',{}],['graph_review_report',{page:1,report}]]:[['graph_review_context',{}],['graph_review_finding',{finding}],['graph_review_report',{page:1,report}]])[index]
+        const finding=JSON.stringify({severity:'medium',confidence:'high',side:'after',line:1,title:regression?'New regression after repair':role==='contracts'?'Return stayed identical':'Return changed · '+role,explanation:regression?'The first patch introduced return value 3.':role==='contracts'?'The return value did not change.':'The changed return value changes behavior.'})
+        call=(regression&&!(loopScenario&&round===1)?[['graph_review_context',{}],['graph_review_report',{page:1,report}]]:[['graph_review_context',{}],['graph_review_finding',{finding}],['graph_review_report',{page:1,report}]])[index]
       } else {
-        const data=verifying?null:await review.handle(project,parent,{action:'review-report',id:snapshot.id},new AbortController().signal)
+        const data=verifying?null:await review.handle(project,parent,{action:'review-report',id:reviewingPatch?repair.repairReviewId:snapshot.id},new AbortController().signal)
         const role=verifying?repair.verifiers.find(run=>run.childSessionId===id).role:data.report.runs.find(run=>run.childSessionId===id)?.role
         const response=responses.get(id)
         const candidates=verifying?repair.issues.map(issue=>({...issue.finding,id:issue.id,role:'original'})):data.report.candidates
-        const votes=candidates.filter(finding=>finding.role!==role).map(finding=>({findingId:finding.id,verdict:verifying||finding.role==='contracts'?'reject':'confirm',reason:verifying?'The applied source now returns 1.':'The actual captured return changed from 1 to 2.',references:[{path:'a.js',side:'after',line:1}],
-          duplicates:verifying||finding.role==='contracts'?[]:candidates.filter(other=>other.id!==finding.id&&other.role!=='contracts').map(other=>other.id),
-          contradicts:verifying?[]:candidates.filter(other=>other.id!==finding.id&&(finding.role==='contracts')!==(other.role==='contracts')).map(other=>other.id)}))
+        const votes=candidates.filter(finding=>finding.role!==role).map(finding=>({findingId:finding.id,verdict:verifying?(loopScenario&&round===1?'confirm':'reject'):!reviewingPatch&&finding.role==='contracts'?'reject':'confirm',reason:verifying?(loopScenario&&round===1?'The initial issue is still present in return 3.':'The applied source now returns 1.'):'Confirmed the changed behavior against captured source.',references:[{path:'a.js',side:'after',line:1}],
+          duplicates:verifying||!reviewingPatch&&finding.role==='contracts'?[]:candidates.filter(other=>other.id!==finding.id&&(reviewingPatch||other.role!=='contracts')).map(other=>other.id),
+          contradicts:verifying||reviewingPatch?[]:candidates.filter(other=>other.id!==finding.id&&(finding.role==='contracts')!==(other.role==='contracts')).map(other=>other.id)}))
         if(index===0||response?.nextPage)call=['graph_review_context',{}]
         else if(response?.page)call=['graph_review_report',{page:response.page,report:JSON.stringify({observations:['Checked source and all peer assertions.'],assessments:votes})}]
         else if(!response?.complete)throw new Error('Missing fixture peer context response: '+JSON.stringify(response))
@@ -96,9 +97,11 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
       const execution=await tree.read(project,{session_id:firstSessionId,turn_seq:turnSeq.get(firstSessionId)},signal,[])
       const originalExecution=await tree.read(project,{session_id:parent,turn_seq:turnSeq.get(parent)},signal,[])
       const reReviewExecution=secondSessionId?await tree.read(project,{session_id:secondSessionId,turn_seq:turnSeq.get(secondSessionId)},signal,[]):null
-      const headers=[]
-      for(const id of [firstSessionId,secondSessionId].filter(Boolean)){
+      const headers=[],cycleExecutions=[]
+      const cycleIds=loopScenario?final.automation.cycles.map(cycle=>cycle.reviewSessionId):[firstSessionId,secondSessionId].filter(Boolean)
+      for(const id of cycleIds){
         const observation=await ctx.sessionQuery.observeSession(id,{signal});headers.push({id:observation.header.id,isSeeded:observation.header.isSeeded,parentSession:observation.header.parentSession});observation[Symbol.dispose]()
+        if(loopScenario)cycleExecutions.push(await tree.read(project,{session_id:id,turn_seq:turnSeq.get(id)},signal,[]))
       }
       const reReviewSnapshot=secondSessionId?await review.handle(project,secondSessionId,{action:'linked-review'},signal):null
       let reconciliation
@@ -114,7 +117,8 @@ export function apply(ctx,{directory,binary,root,verifyRepair=false}) {
         const priorReport=await review.handle(project,firstSessionId,{action:'review-report',id:snapshot.id},signal)
         reconciliation={cycle,report,tree:treeResult,priorReportId:priorReport.report?.id}
       }
-      await writeFile(join(directory,'review-result.json'),JSON.stringify({result,execution,originalExecution,reReviewExecution,headers,parent,firstSessionId,secondSessionId,reReviewSnapshot:reReviewSnapshot?.id,reconciliation,toolsByChild,seenLive,final,source:await readFile(join(root,'a.js'),'utf8')}))
+      const priorRepair=loopScenario?await review.handle(project,parent,{action:'review-progress',id:final.repair.rounds[0].repairReviewId,path:'a.js'},signal):null
+      await writeFile(join(directory,'review-result.json'),JSON.stringify({result,execution,originalExecution,reReviewExecution,headers,cycleExecutions,priorRepair,parent,firstSessionId,secondSessionId,reReviewSnapshot:reReviewSnapshot?.id,reconciliation,toolsByChild,seenLive,final,source:await readFile(join(root,'a.js'),'utf8')}))
     } catch(error) { await writeFile(join(directory,'review-result.json'),JSON.stringify({error:error.stack})) }
   },{global:true})
   ctx.effect(()=>async()=>{await review.dispose();await nativeReview.dispose();await tree.dispose()})
