@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { reviewPath } from './review-snapshot.mjs'
 import { packReviewRecords } from './review-model.mjs'
+import { compareFixFiles } from './review-versions.mjs'
 
 const exec=promisify(execFile), maxFile=2*1024*1024
 export const contentDigest=value=>createHash('sha256').update(value).digest('hex')
@@ -141,6 +142,40 @@ export function selectFixChanges(changes,acceptedIds) {
   return result
 }
 
+// The Fixer cites the same version-to-version hunks displayed by the graph.
+// The model sees bounded excerpts, while IDs cover the full changes.
+function revisionHunks(prior,changes) {
+  const records=[]
+  for(const file of compareFixFiles(prior,changes)){
+    const rows=Map.groupBy(file.diff.rows.filter(row=>row.hunkId),row=>row.hunkId)
+    for(const hunk of file.hunks){
+      const lines=rows.get(hunk.id)??[]
+      const sample=lines.length>6?[...lines.slice(0,3),null,...lines.slice(-3)]:lines
+      const code=sample.map(row=>row===null?'…':(row.kind==='added'?'+':'-')+
+        (row.text.length>240?row.text.slice(0,240).toWellFormed()+'…':row.text)).join('\n')
+      records.push({type:'fix-hunk',path:file.path,status:file.status,...hunk,beforeEol:file.beforeEol,afterEol:file.afterEol,code})
+    }
+  }
+  return records
+}
+
+function validateResponses(input,commentIds,hunkIds) {
+  if(!Array.isArray(input)||input.length!==commentIds.size)
+    throw new Error('Include one response per fix-comment in graph_fix_finish.responses.')
+  const remaining=new Set(commentIds)
+  return input.map(item=>{
+    if(!remaining.delete(item?.commentId))throw new Error('Use each fix-comment id exactly once as commentId.')
+    const {commentId,status,hunkIds:refs}=item,reason=text(item.reason,1800)
+    if(!['addressed','partial','unresolved'].includes(status)||!reason)
+      throw new Error('Each comment needs a status (addressed, partial or unresolved) and a reason.')
+    if(!Array.isArray(refs)||new Set(refs).size!==refs.length||refs.some(id=>!hunkIds.has(id)))
+      throw new Error('Use distinct hunkIds from the latest graph_fix_diff result for each comment.')
+    if(status==='unresolved'?refs.length:!refs.length)
+      throw new Error('Cite changed hunks for addressed or partial feedback. Use an empty hunkIds array for unresolved feedback.')
+    return {commentId,status,reason,hunkIds:[...refs]}
+  })
+}
+
 // Edits are proposals against an immutable capture. The model has no direct
 // filesystem tool and cannot write into the user's checkout while reasoning.
 export function createFixAssignment({baseline,issues,records,allowedPaths,signal,budget=12000,onProgress=()=>{}}) {
@@ -148,7 +183,10 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
   const pages=packReviewRecords([{type:'fix-scope',issues:issues.map(({id,finding})=>({id,path:finding.path,side:finding.side,line:finding.line,title:finding.title}))},
     ...issues.map(issue=>({type:'confirmed-finding',...issue})),...records,...[...allowed].map(path=>({type:'editable-path',path,exists:baseline.entries.has(path)}))],{page:999999999,totalPages:999999999},budget)
   const visited=new Set(), files=new Map()
-  let result=null
+  const commentIds=new Set(records.filter(record=>record.type==='fix-comment').map(record=>record.id))
+  const prior=records.filter(record=>record.type==='prior-fix')
+  const netChanges=()=>[...files.values()].filter(file=>file.before!==file.after)
+  let result=null,comparison
   const assertActive=()=>{signal.throwIfAborted();if(result)throw new Error('The fixer already submitted its final result.')}
   const issueList=value=>{
     if (!Array.isArray(value)||!value.length||value.some(id=>!ids.has(id))) throw new Error('Associate every edit with at least one confirmed issue ID.')
@@ -160,6 +198,22 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
     if (!Number.isSafeInteger(page)||page<1||page>pages.length)throw new Error('Choose a valid evidence page.')
     visited.add(page);progress(callId)
     return {page,totalPages:pages.length,nextPage:page<pages.length?page+1:null,records:pages[page-1]}
+  }
+  function currentDiff() {
+    if(!comparison){
+      const hunks=revisionHunks(prior,netChanges())
+      const groups=packReviewRecords(hunks,{page:999999999,totalPages:999999999,nextPage:999999999},budget)
+      comparison={pages:groups.length?groups:[[]],visited:new Set(),ids:new Set(hunks.map(hunk=>hunk.id))}
+    }
+    return comparison
+  }
+  function diff(page,callId) {
+    assertActive()
+    if(!commentIds.size||!prior.length)throw new Error('graph_fix_diff is for a revision with a prior fix and line comments.')
+    const current=currentDiff(),totalPages=current.pages.length
+    if(!Number.isSafeInteger(page)||page<1||page>totalPages)throw new Error('Choose a valid graph_fix_diff page starting at 1.')
+    current.visited.add(page);progress(callId)
+    return {page,totalPages,nextPage:page<totalPages?page+1:null,records:current.pages[page-1]}
   }
   async function read(path,offset=0,callId) {
     assertActive()
@@ -188,6 +242,7 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
     const after=file.after.slice(0,at)+newText+file.after.slice(at+oldText.length)
     if(!bounded(after))throw new Error('The replacement is not bounded UTF-8 text.')
     file.edits=stageEdit(file,at,oldText,newText,linked)
+    comparison=undefined
     file.after=after
     if(file.before===null&&!after)files.delete(path)
     progress(callId)
@@ -198,6 +253,7 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
     const linked=issueList(issueIds)
     if(!reviewPath(path)||baseline.entries.has(path)||files.has(path)||!dirs.has(dirname(path)))throw new Error('Choose a new file within a captured dependency directory.')
     if(typeof source!=='string'||!source||!bounded(source))throw new Error('Provide nonempty bounded UTF-8 source text.')
+    comparison=undefined
     files.set(path,{path,before:null,after:source,edits:[{start:0,end:0,text:source,issueIds:linked}]});progress(callId)
     return {accepted:true,path,digest:contentDigest(source),issueIds:linked}
   }
@@ -210,7 +266,7 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
       if(!ids.has(item?.id)||outcomes.has(item.id)||!['addressed','unresolved'].includes(item.status)||!text(item.reason,1800))throw new Error('Each issue requires one valid status and explanation.')
       outcomes.set(item.id,{id:item.id,status:item.status,reason:text(item.reason,1800)})
     }
-    const changes=[...files.values()].filter(file=>file.before!==file.after)
+    const changes=netChanges()
     for(const outcome of outcomes.values()) {
       const owned=changes.some(file=>file.edits.some(edit=>edit.issueIds.includes(outcome.id)))
       if(outcome.status==='unresolved'&&owned)throw new Error('Revert unfinished proposals before marking an issue unresolved.')
@@ -219,11 +275,19 @@ export function createFixAssignment({baseline,issues,records,allowedPaths,signal
     const projected=selectFixChanges(changes,ids)
     if(changes.some((file,i)=>file.path!==projected[i]?.path||file.after!==projected[i].after))
       throw new Error('The individual proposals do not reproduce the staged source. Review each edit before finishing.')
-    result={complete:true,items:[...outcomes.values()],summary:text(input.summary,3000),callId}
+    let responses
+    if(changes.length&&commentIds.size&&prior.length){
+      const current=currentDiff()
+      if(current.ids.size){
+        if(current.visited.size!==current.pages.length)throw new Error('Read every graph_fix_diff page after your last edit before responding to comments.')
+        responses=validateResponses(input.responses,commentIds,current.ids)
+      }
+    }
+    result={complete:true,items:[...outcomes.values()],summary:text(input.summary,3000),callId,...(responses&&{responses})}
     progress(callId)
     return {complete:true,changedFiles:changes.map(file=>file.path),items:result.items}
   }
-  return {context,read,edit,create,finish,result:()=>result??{complete:false},changes:()=>result?[...files.values()].filter(file=>file.before!==file.after).map(file=>({...file,issues:[...new Set(file.edits.flatMap(edit=>edit.issueIds))]})):[]}
+  return {context,read,edit,create,diff,finish,result:()=>result??{complete:false},changes:()=>result?netChanges().map(file=>({...file,issues:[...new Set(file.edits.flatMap(edit=>edit.issueIds))]})):[]}
 }
 
 async function currentFile(root,path) {

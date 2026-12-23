@@ -7,11 +7,13 @@ import { digest } from './review-analysis.mjs'
 import { recordsOf, reviewers } from './review-model.mjs'
 import { evidenceRanges, findingRevision, normalizeAssessment } from './review-consensus.mjs'
 import { applyFixChanges, capturedText, createFixAssignment, fixConflicts, selectFixChanges } from './review-repair.mjs'
-import { changeComment, encodeDraft, feedbackFor, proposalToken, revisedDraft, revisionEvidence } from './review-feedback.mjs'
+import { previewFile } from './review-versions.mjs'
+import { changeComment, compareProposals, comparisonArchive, encodeDraft, feedbackFor, proposalToken, revisedDraft, revisionEvidence, versionInfo } from './review-feedback.mjs'
 
 export const repairSchema=`CREATE TABLE IF NOT EXISTS review_repairs(id TEXT PRIMARY KEY,review TEXT,report TEXT,started INTEGER,body TEXT);
   CREATE INDEX IF NOT EXISTS repairs_review ON review_repairs(review,started);
-  CREATE TABLE IF NOT EXISTS review_fix_drafts(repair TEXT PRIMARY KEY,round INTEGER,body TEXT NOT NULL);`
+  CREATE TABLE IF NOT EXISTS review_fix_drafts(repair TEXT PRIMARY KEY,round INTEGER,body TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS review_fix_versions(repair TEXT,round INTEGER,body TEXT NOT NULL,PRIMARY KEY(repair,round));`
 const message=error=>String(error?.message??error).slice(0,600)
 
 // Keep source out of the frequently polled review summary. An approval names
@@ -45,22 +47,6 @@ function revisionFailed(record,round,status,error) {
   record.error=error
   Object.assign(round.revisionFixer,{status,error,endedAt:Date.now()})
   delete round.revisingId
-}
-
-function lineEndings(text) {
-  if(text===null)return 'New file'
-  if(!text)return 'Empty file'
-  const crlf=text.includes('\r\n'),lf=/(^|[^\r])\n/.test(text)
-  const style=crlf&&lf?'Mixed LF/CRLF':crlf?'CRLF':lf?'LF':''
-  return [style,!text.endsWith('\n')?'No final newline':''].filter(Boolean).join(' · ')
-}
-
-function previewFile({path,before,after}) {
-  const beforeEol=lineEndings(before),afterEol=lineEndings(after)
-  // The normal review diff normalizes CRLF. Make changed or mixed line
-  // endings visible here, including when those are the only edits.
-  const visible=text=>beforeEol===afterEol&&!beforeEol.startsWith('Mixed')?text:text.replaceAll('\r','␍')
-  return {path,status:before===null?'added':'modified',beforeEol,afterEol,diff:lineDiff(visible(before??''),visible(after))}
 }
 
 function finalIssues(report,raw) {
@@ -109,6 +95,13 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     remember(db,review.id,record);return record
   }
   function save(db,record) {
+    // The draft is claimed and archived together. A failed preflight, abort
+    // or interrupted apply must not leave an unused source archive behind.
+    const round=record.rounds?.at(-1)
+    if(record.status!=='running'&&round?.comparisons&&!round.applied){
+      db.prepare('DELETE FROM review_fix_versions WHERE repair=? AND round=?').run(record.id,round.number)
+      delete round.comparisons
+    }
     db.prepare('INSERT INTO review_repairs VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body')
       .run(record.id,record.reviewId,record.reportId,record.startedAt,JSON.stringify(record))
     remember(db,record.reviewId,record)
@@ -140,12 +133,13 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
   function repairSummary(record,full){
     if(!record.rounds){const {issues,votes,...summary}=record;return full?record:summary}
     const {rounds,...workflow}=record,last=rounds.at(-1)??{}
-    const {issues,votes,status:roundStatus,...details}=last
+    const {issues,votes,comparisons,status:roundStatus,...details}=last
     const history=rounds.map(round=>{
       const {number,sourceReviewId,repairReviewId,fixerSessionId,reReviewTask,status,decisions,validation}=round
       const accepted=decisions?.filter(choice=>choice.decision==='accept').length
       return {number,sourceReviewId,repairReviewId,fixerSessionId,reReviewTask,status,attempted:round.issues.length,
         ...(decisions&&{accepted,rejected:decisions.length-accepted}),
+        ...(round.applied&&round.comparisons&&{comparisons:round.comparisons}),
         verified:round.verified??0,newConfirmed:round.newConfirmed??0,
         validation:validation?{status:validation.status,testStatus:validation.testStatus,tests:validation.tests.length,failed:validation.tests.filter(test=>test.status==='fail').length}:null,
         remaining:round.remainingAfter??round.issues.length,error:round.error??null}
@@ -555,8 +549,25 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     const files=selectFixChanges(draft.changes,[issueId]).map(previewFile)
     if(!files.length)throw new Error('The selected fix has no previewable changes.')
     await loadSnapshot(project,db,round.sourceReviewId)
-    const {version,commentVersion,comments,history}=feedbackFor(draft,issueId)
-    return {issueId,sourceReviewId:round.sourceReviewId,files,token:token(issueId),version,commentVersion,comments,history}
+    const {version,commentVersion,comments}=feedbackFor(draft,issueId)
+    return {issueId,sourceReviewId:round.sourceReviewId,files,token:token(issueId),version,commentVersion,comments,...versionInfo(draft,issueId)}
+  }
+  async function compare({db,project,review,input}){
+    const record=current(db,review),{repairId,roundNumber,issueId,fromVersion,toVersion}=input
+    const round=record?.rounds?.find(item=>item.number===roundNumber)
+    if(!round||record.id!==repairId||!round.proposals?.some(item=>item.id===issueId))
+      throw new Error('Select a proposal in this repair.')
+    let draft
+    if(round.applied&&round.comparisons?.some(item=>item.id===issueId)){
+      const row=db.prepare('SELECT body FROM review_fix_versions WHERE repair=? AND round=?').get(repairId,roundNumber)
+      if(!row)throw new Error('These proposal versions are unavailable.')
+      draft=JSON.parse(row.body)
+    }else if(round===record.rounds.at(-1)&&record.status==='awaiting-approval'){
+      draft=pendingDraft(db,project,review,input).draft
+    }else throw new Error('No versions are available for this proposal.')
+    const comparison=compareProposals(draft,issueId,fromVersion,toVersion)
+    await loadSnapshot(project,db,round.sourceReviewId)
+    return {...comparison,sourceReviewId:round.sourceReviewId}
   }
   function editableDraft(db,project,review,input) {
     const pending=pendingDraft(db,project,review,input)
@@ -611,14 +622,14 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
         // The first assignment may have edited a dependency shared by
         // multiple findings. Keep the prior proposal's own files in scope.
         for(const entry of feedback)if(entry.type==='prior-fix')allowed.add(entry.path)
-        const {changes,...result}=await nativeReview.fix({project,sessionId,signal:control,launch:launch(project,sessionId,base,'fixer',control),
+        const {changes,responses,...result}=await nativeReview.fix({project,sessionId,signal:control,launch:launch(project,sessionId,base,'fixer',control),
           makeFixAssignment:(budget,onProgress)=>createFixAssignment({baseline,issues:[issue],records:[...feedback,...evidenceRecords],allowedPaths:[...allowed],signal:control,budget,onProgress}),
           onProgress:progress=>{Object.assign(round.revisionFixer,progress);publish(job)}})
         await releaseCaptures(baseline);baseline=null
         control.throwIfAborted();assertCurrentReports(job)
         const item=result.items?.find(item=>item.id===issueId)
         if(item?.status!=='addressed'||!changes?.length)throw new Error(item?.reason||'Fixer could not revise the proposal. The previous preview is still available.')
-        const revised=revisedDraft(draft,issueId,changes,result.summary??item.reason)
+        const revised=revisedDraft(draft,issueId,changes,result.summary||item.reason,responses)
         const fixer={...round.fixer,items:round.fixer.items.map(previous=>previous.id===issueId?item:previous)}
         const revisionFixer={...round.revisionFixer,...result,status:'completed',endedAt:Date.now()}
         updateDraft(db,pending,revised,{fixer,revisionFixer})
@@ -640,6 +651,7 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     const sources=accepted.length?restoreSources(db,record):[]
     const changes=accepted.length?selectFixChanges(draft.changes,accepted):[]
     if(accepted.some(id=>!changes.some(file=>file.issues.includes(id))))throw new Error('The chosen fixes no longer match their previews.')
+    const archive=comparisonArchive(draft,accepted)
 
     // Claim a draft exactly once, including across simultaneous requests from
     // different Harness tabs. Discarding never needs a valid workspace.
@@ -647,6 +659,13 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     try{
       const deleted=db.prepare('DELETE FROM review_fix_drafts WHERE repair=? AND round=? AND body=?').run(record.id,round.number,body)
       if(!deleted.changes)throw new Error('This preview was already decided.')
+      if(archive){
+        db.prepare('INSERT INTO review_fix_versions VALUES(?,?,?)').run(record.id,round.number,encodeDraft(archive))
+        round.comparisons=archive.feedback.map(({id})=>{
+          const {title,path}=round.proposals.find(proposal=>proposal.id===id)
+          return {id,title,path,versions:versionInfo(archive,id).versions}
+        })
+      }
       round.decisions=decisions;round.targetIds=accepted
       round.status=record.status=accepted.length?'running':'discarded'
       round.phase=record.phase=accepted.length?'preflight':'finished'
@@ -698,7 +717,7 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
     await Promise.race([scheduled.promise,job.work])
     if(!round.reReviewTask?.reviewSessionId||record.status==='awaiting-review')throw new Error(record.error??'Could not start the new review task.')
   }
-  return {view,start,preview,comment,revise,decide,reReview,hasPendingRepair:(db,review)=>{
+  return {view,start,preview,compare,comment,revise,decide,reReview,hasPendingRepair:(db,review)=>{
     const record=current(db,review)
     return ['awaiting-review','awaiting-approval'].includes(record?.status)||record?.phase==='revising'
   },

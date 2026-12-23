@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { digest } from './review-analysis.mjs'
 import { contentDigest, replaceFixProposal, selectFixChanges } from './review-repair.mjs'
+import { compareFixFiles } from './review-versions.mjs'
 
 export function encodeDraft(draft) {
   const body=JSON.stringify(draft)
@@ -76,12 +77,85 @@ export function revisionEvidence(draft,issueId) {
   ]
 }
 
-export function revisedDraft(draft,issueId,changes,summary) {
+// Store edits in captured coordinates, never a copy of the entire project or
+// the other proposals. Keep one baseline per path even when a later version
+// drops a file. No comparison depends on what is in the checkout today.
+function ownedEdits(changes,owners) {
+  const files=[]
+  for(const {path,edits} of changes){
+    const selected=[]
+    for(const edit of edits){
+      const issueIds=edit.issueIds.filter(id=>owners.has(id))
+      if(issueIds.length)selected.push({...edit,issueIds})
+    }
+    if(selected.length)files.push({path,edits:selected})
+  }
+  return files
+}
+
+function withBaselines(draft,changes,feedback) {
+  const original=new Map([...(draft.retired??[]),...draft.changes].map(file=>[file.path,file.before]))
+  const retired=new Map()
+  for(const item of feedback)for(const version of item.history)for(const {path} of version.files??[]){
+    if(!original.has(path))throw new Error('Missing capture for an earlier version of '+path)
+    retired.set(path,{path,before:original.get(path)})
+  }
+  for(const file of changes)retired.delete(file.path)
+  return {changes,feedback,retired:[...retired.values()]}
+}
+
+export function revisedDraft(draft,issueId,changes,summary,responses) {
   const previous=feedbackFor(draft,issueId)
   const replacement=replaceFixProposal(draft.changes,issueId,changes)
-  const files=selectFixChanges(replacement,[issueId])
-  if(!files.length||fingerprint(files)===fingerprint(selectFixChanges(draft.changes,[issueId])))
+  const prior=selectFixChanges(draft.changes,[issueId]),files=selectFixChanges(replacement,[issueId])
+  if(!files.length||fingerprint(files)===fingerprint(prior))
     throw new Error('Fixer returned no changes to the preview. Your comments and previous proposal are still available.')
-  const history=[...previous.history,{version:previous.version,comments:previous.comments,summary}]
-  return saveFeedback({...draft,changes:replacement},{id:issueId,version:previous.version+1,commentVersion:0,comments:[],history})
+  const lookup=sourceLines(prior)
+  const replies=previous.comments.map(comment=>{
+    const reply=responses?.find(item=>item.commentId===comment.id)
+    if(!reply)throw new Error('Fixer did not report how it handled every comment. The earlier preview is still available.')
+    const code=lookup(comment)
+    return {...reply,code:code.length>500?code.slice(0,500).toWellFormed()+'…':code}
+  })
+  const history=[...previous.history,{version:previous.version,comments:previous.comments,summary,
+    responses:replies,files:ownedEdits(draft.changes,new Set([issueId]))}]
+  const next=saveFeedback(draft,{id:issueId,version:previous.version+1,commentVersion:0,comments:[],history})
+  return {...next,...withBaselines(draft,replacement,next.feedback)}
+}
+
+// Old installations saved only the discussion. Never guess historical source
+// or attribute an edit by proximity to a comment.
+export function versionInfo(draft,issueId) {
+  const item=feedbackFor(draft,issueId)
+  const versions=item.history.filter(entry=>entry.files?.length).map(entry=>entry.version).concat(item.version)
+  const history=item.history.map(({version,comments,summary,responses})=>({
+    version,comments,summary,available:versions.includes(version)&&versions.includes(version+1),
+    responses:responses??comments.map(({id})=>({commentId:id,status:'unlinked',hunkIds:[],reason:'No changes were recorded for this comment in the earlier preview format.'}))
+  }))
+  return {versions,history}
+}
+
+export function compareProposals(draft,issueId,fromVersion,toVersion) {
+  const info=versionInfo(draft,issueId),item=feedbackFor(draft,issueId)
+  if(!info.versions.includes(fromVersion)||!info.versions.includes(toVersion)||fromVersion>=toVersion)
+    throw new Error('Select two available versions of the same proposal, earlier version first.')
+  const original=new Map([...(draft.retired??[]),...draft.changes].map(file=>[file.path,file.before]))
+  function project(version) {
+    if(version===item.version)return selectFixChanges(draft.changes,[issueId])
+    const {files}=item.history.find(entry=>entry.version===version)
+    return selectFixChanges(files.map(file=>({...file,before:original.get(file.path)})),[issueId])
+  }
+  return {...info,issueId,fromVersion,toVersion,files:compareFixFiles(project(fromVersion),project(toVersion))}
+}
+
+// Archive only accepted, versioned proposals. In particular, do not retain
+// rejected edits, unsent notes, or validation settings with the comparison.
+export function comparisonArchive(draft,accepted) {
+  const feedback=(draft.feedback??[]).filter(item=>accepted.includes(item.id)&&item.history.some(entry=>entry.files?.length))
+    .map(({id,version,history})=>({id,version,history}))
+  if(!feedback.length)return null
+  const original=new Map(draft.changes.map(file=>[file.path,file.before]))
+  const changes=ownedEdits(draft.changes,new Set(feedback.map(item=>item.id)))
+    .map(file=>({...file,before:original.get(file.path)}))
+  return withBaselines(draft,changes,feedback)
 }
