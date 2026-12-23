@@ -425,6 +425,10 @@ window.__ModuleLoader__.load({
             if (pendingReplay?.sessionId === sessionId && pendingReplay.requestId === message.requestId) pendingReplay = undefined
             return
           }
+          if (message.kind === 'ai-infra-graph-review-task') {
+            if(validSession(message.actionSessionId)&&message.actionSessionId!==sessionId)context.get('uiWorkspace')?.openSession?.(message.actionSessionId)
+            return
+          }
           if (message.kind === 'ai-infra-graph-trajectory') {
             const { actionSessionId, callId } = message
             if (!validSession(actionSessionId) || !validCall(callId)) return

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { buildReviewSnapshot, captureReviewWorkspace, lineDiff, reviewPath } from './review-snapshot.mjs'
-import { collectReviewContext } from './review-context.mjs'
+import { collectReviewContext,reachableReviewFiles } from './review-context.mjs'
+import { planReview } from './review-planner.mjs'
 import { recordsOf, reviewers } from './review-model.mjs'
 import { evidenceRanges, findingRevision, normalizeAssessment } from './review-consensus.mjs'
 import { applyFixChanges, capturedText, createFixAssignment } from './review-repair.mjs'
@@ -72,9 +73,10 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
   function launch(project,sessionId,review,role,signal) {
     return (childId,start)=>launchReviewer?launchReviewer({project,sessionId,review,role,childId,signal},start):start()
   }
-  async function verification({project,sessionId,review,repair,baseline,terminal,record,control,db,roles}) {
+  async function verification({project,sessionId,review,repair,baseline,terminal,record,control,db,roles,targetIssues}) {
+    const selectedIds=new Set(targetIssues.map(issue=>issue.id))
     const paths=new Set(repair.files.map(file=>file.path))
-    for(const issue of record.issues){
+    for(const issue of targetIssues){
       for(const finding of issue.members){paths.add(finding.path);for(const ref of finding.related??[])paths.add(ref.path)}
       for(const assessment of issue.assessments??[])for(const ref of assessment.references??[])paths.add(ref.path)
     }
@@ -90,7 +92,7 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       const dependencyContext=await collectReviewContext(repair,file,diff,(side,sourcePath)=>capturedText(side==='before'?baseline:terminal,sourcePath,control),control)
       evidences.push({path,base:repair.base,head:repair.head,diff,symbols:file.symbols,dependencyContext})
     }
-    const candidates=record.issues.map(issue=>({...issue.finding,id:issue.id,role:'original',originalRole:issue.finding.role,members:issue.members,fixer:record.fixer.items.find(item=>item.id===issue.id)}))
+    const candidates=targetIssues.map(issue=>({...issue.finding,id:issue.id,role:'original',originalRole:issue.finding.role,members:issue.members,fixer:record.fixer.items.find(item=>item.id===issue.id)}))
     const byId=new Map(candidates.map(finding=>[finding.id,finding])),ranges=evidenceRanges(evidences)
     const sources=new Map(),evidenceRecords=[]
     for(const evidence of evidences)for(const item of recordsOf(evidence)) {
@@ -122,10 +124,10 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       }catch(error){Object.assign(run,{status:control.aborted?'aborted':'error',error:message(error),endedAt:Date.now()})}
       partial ||= run.status!=='completed';save(db,record)
     }
-    await Promise.all(roles.map(role=>assess(role,'verification')));control.throwIfAborted()
-    await assess('lead','verification-lead');control.throwIfAborted()
+    if(candidates.length){await Promise.all(roles.map(role=>assess(role,'verification')));control.throwIfAborted();await assess('lead','verification-lead');control.throwIfAborted()}
     const grouped=Map.groupBy(record.votes,vote=>vote.findingId)
     const outcomes=record.issues.map(issue=>{
+      if(!selectedIds.has(issue.id))return {id:issue.id,status:'unverified',reason:'No changed source in the captured dependency chain.',counts:{confirm:0,reject:0,uncertain:0}}
       const votes=grouped.get(issue.id)??[],counts={confirm:0,reject:0,uncertain:0}
       for(const vote of votes)counts[vote.verdict]++
       const lead=votes.find(vote=>vote.role==='lead')?.verdict
@@ -143,9 +145,10 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       control.throwIfAborted()
       baseline=await captureReviewWorkspace(project.root,control)
       if(baseline.fingerprint!==review.workFingerprint)throw new Error('The working tree changed since the final review. Compare and review the current source first.')
-      const evidenceRecords=[],allowed=new Set(),paths=new Set(issues.flatMap(issue=>issue.members.map(finding=>finding.path)))
+      const evidenceRecords=[],allowed=new Set(),originalContexts=new Map(),paths=new Set(issues.flatMap(issue=>issue.members.map(finding=>finding.path)))
       for(const path of paths) {
         const evidence=await loadEvidence(project,db,review,path,control)
+        originalContexts.set(path,evidence.dependencyContext)
         for(const item of recordsOf(evidence))evidenceRecords.push({...item,reviewFile:path})
         for(const block of evidence.dependencyContext.sources)if(block.phases.includes('after'))allowed.add(block.path)
         allowed.add(path)
@@ -182,8 +185,25 @@ export function createReviewRepair({binary,nativeReview,consensus,launchReviewer
       if(review.task)repair.task={...review.task}
       await saveSnapshot(repair,project,db)
       record.repairReviewId=repair.id;record.phase='verifying';save(db,record)
-      const roles=report.coverage.roles.filter(role=>Object.hasOwn(reviewers,role))
-      const verificationResult=await verification({project,sessionId,review,repair,baseline,terminal,record,control,db,roles})
+      const changedPaths=new Set(repair.files.map(file=>file.path))
+      const targetIssues=issues.filter(issue=>{
+        if(record.changes.some(change=>change.issueIds.includes(issue.id)))return true
+        for(const finding of issue.members){
+          const context=originalContexts.get(finding.path)
+          if(!context?.stats.complete||!repair.complete)return true
+          const paths=new Set([finding.path,...(finding.related??[]).map(ref=>ref.path),...context.phases.flatMap(phase=>phase.nodes.map(node=>node.path))])
+          for(const graph of [repair.before,repair.after])for(const path of reachableReviewFiles(graph,[finding.path]))paths.add(path)
+          if([...paths].some(path=>changedPaths.has(path)))return true
+        }
+        return false
+      })
+      const planned=planReview(repair,{smart:true}),needed=new Set(planned.files.flatMap(file=>file.roles))
+      for(const issue of targetIssues)for(const member of issue.members)needed.add(member.role)
+      const previousRoles=report.coverage.roles.filter(role=>Object.hasOwn(reviewers,role)),roles=previousRoles.filter(role=>needed.has(role))
+      for(const role of previousRoles)if(roles.length<2&&!roles.includes(role))roles.push(role)
+      for(const role of ['logic','tests'])if(roles.length<2&&!roles.includes(role))roles.push(role)
+      record.verificationScope={total:issues.length,selected:targetIssues.length,skipped:issues.length-targetIssues.length,roles,changedFiles:[...changedPaths]};save(db,record)
+      const verificationResult=await verification({project,sessionId,review,repair,baseline,terminal,record,control,db,roles,targetIssues})
       record.outcomes=verificationResult.outcomes;record.phase='regression-review';save(db,record)
       record.regression=await reviewPatch({project,sessionId,review:repair,roles,signal:control});save(db,record)
       // Do not attribute a verification to a working tree that subsequently

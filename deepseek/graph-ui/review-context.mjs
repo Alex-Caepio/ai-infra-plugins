@@ -33,7 +33,10 @@ export function reachableReviewFiles(graph, changedPaths) {
   return result
 }
 
+const graphIndexes=new WeakMap()
 function buildIndex(graph) {
+  const cached=graphIndexes.get(graph)
+  if(cached)return cached
   const nodes = new Map(), symbols = new Map(), byPath = new Map()
   const incoming = new Map(), outgoing = new Map()
   function file(path) {
@@ -96,7 +99,8 @@ function buildIndex(graph) {
       resolution: { source: 'file', target: 'file' } }
     add(outgoing, edge.from, edge); add(incoming, edge.to, edge)
   }
-  return { nodes, byPath, symbols, file, atLine, incoming, outgoing }
+  const result={ nodes, byPath, symbols, file, atLine, incoming, outgoing }
+  graphIndexes.set(graph,result);return result
 }
 
 function rootsFor(index, file, phase, rows) {

@@ -41,11 +41,12 @@ function findList(result) {
 }
 
 export function recordsOf(evidence) {
-  const { dependencyContext, diff, ...metadata } = evidence
+  const { dependencyContext, diff, dependencyCache, methodAnalysis, ...metadata } = evidence
   const records = [{ type:'review-metadata', value:metadata }]
   for (const row of diff) records.push({ type:'diff-row', ...row })
   const blocks = new Map(dependencyContext.sources.map(source => [source.id, source]))
-  const emitted = new Set()
+  const emitted = new Set(),notes=new Map((methodAnalysis??[]).map(item=>[item.sourceId,item.note]))
+  function emit(block){emitted.add(block.id);records.push({type:'source-block',...block});if(notes.has(block.id))records.push({type:'cached-method-analysis',sourceId:block.id,note:notes.get(block.id),scope:'Local source and direct references; verify changed interactions independently.'})}
   for (const phase of dependencyContext.phases) {
     records.push({ type:'graph-roots', phase:phase.phase, roots:phase.roots })
     const outgoing = Map.groupBy(phase.edges, edge => edge.from)
@@ -53,13 +54,12 @@ export function recordsOf(evidence) {
       records.push({ type:'graph-node', ...node })
       const block = blocks.get(node.source?.id)
       if (block && !emitted.has(block.id)) {
-        emitted.add(block.id)
-        records.push({ type:'source-block', ...block })
+        emit(block)
       }
       for (const edge of outgoing.get(node.id) ?? []) records.push({ type:'graph-edge', phase:phase.phase, ...edge })
     }
   }
-  for (const block of dependencyContext.sources) if (!emitted.has(block.id)) records.push({ type:'source-block', ...block })
+  for (const block of dependencyContext.sources) if (!emitted.has(block.id)) emit(block)
   return records
 }
 

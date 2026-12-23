@@ -63,7 +63,7 @@ export function createReviewConsensus({nativeReview,launchReviewer,loadEvidence}
   }
   function coverageOf(db,review) {
     const runs=db.prepare('SELECT fingerprint,body FROM reviewer_context_runs WHERE review=?').all(review.id).map(row=>({fingerprint:row.fingerprint,...JSON.parse(row.body)}))
-    const complete=runs.filter(run=>run.status==='completed'&&!run.error)
+    const complete=runs.filter(run=>['completed','cached'].includes(run.status)&&!run.error)
     return {roles:[...new Set(complete.map(run=>run.role))].filter(role=>Object.hasOwn(reviewers,role)).sort(),reviewedFiles:new Set(complete.map(run=>run.fingerprint)).size,
       totalFiles:review.files.length,independentRuns:runs.length,partialRuns:runs.filter(run=>run.error||run.partial).length}
   }
