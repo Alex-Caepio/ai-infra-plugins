@@ -30,7 +30,7 @@ async function runWebFixture(options,patch,resultPath){
     if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL')
   }
 }
-async function executeFixture(t,verifyRepair=false,loopScenario=false,web=false){
+async function executeFixture(t,{verifyRepair=false,loopScenario=false,web=false,rejectSecond=false}={}){
   const directory=await mkdtemp(join(tmpdir(),'dsh-native-review-')),root=join(directory,'project')
   t.after(()=>rm(directory,{recursive:true,force:true}))
   await mkdir(root)
@@ -43,7 +43,7 @@ async function executeFixture(t,verifyRepair=false,loopScenario=false,web=false)
   await run('git',['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','Initial'],options)
   await writeFile(join(root,'a.js'),'export function a() { return 2 }\n'+(selective?'export function b() { return 5 }\n':''))
   const patch=join(directory,'fixture.yml')
-  await writeFile(patch,JSON.stringify([{id:'session-title-llm',disabled:true},{insert:[{id:'review-native-fixture',name:join(import.meta.dirname,'review-native-fixture.mjs'),config:{root,directory,verifyRepair,loopScenario,web,binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')}}]}]))
+  await writeFile(patch,JSON.stringify([{id:'session-title-llm',disabled:true},{insert:[{id:'review-native-fixture',name:join(import.meta.dirname,'review-native-fixture.mjs'),config:{root,directory,verifyRepair,loopScenario,web,rejectSecond,binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')}}]}]))
   if(web)return runWebFixture(options,patch,join(directory,'review-result.json'))
   await run('dsh',['headless','--patch',patch,'--json','Native code review fixture'],options)
   return JSON.parse(await readFile(join(directory,'review-result.json'),'utf8'))
@@ -82,20 +82,41 @@ test('native reviewers report live, peer-review each other and reconcile duplica
   }
 })
 
-for(const web of [false,true])test(`manual fixes from ${web?'a completed Web review task':'headless Harness'} ignore autoFix and load dependencies into a fresh re-review task on demand`,async t=>{
-  const {initial,pauses,fixScopes,workspaceSessions,dependencySeen,result,execution,originalExecution,reReviewExecution,headers,parent,firstSessionId,secondSessionId,reReviewSnapshot,toolsByChild,final,source,error}=await executeFixture(t,true,false,web)
+function assertPreview({preview,issueIds},source,after,shared=false){
+  assert.equal(preview.canDecide,true);assert.equal(preview.canReReview,false)
+  assert.equal(preview.source,source);assert.equal(preview.changes,0);assert.equal(preview.validated,false)
+  assert.deepEqual(preview.proposals.map(item=>item.issueId).toSorted(),issueIds.toSorted())
+  for(const item of preview.proposals){
+    const line=shared?1:issueIds.indexOf(item.issueId)+1
+    assert.deepEqual(item.sharedWith,shared?issueIds.filter(id=>id!==item.issueId):[])
+    assert.deepEqual(item.files,[{path:'a.js',status:'modified',rows:[
+      {kind:'removed',oldLine:line,newLine:null,text:source.split('\n')[line-1]},
+      {kind:'added',oldLine:null,newLine:line,text:after[line-1]},
+    ]}])
+  }
+}
+
+for(const {web,rejectSecond} of [{web:false},{web:true},{web:false,rejectSecond:true}])test(
+  rejectSecond?'native Fixer previews independent edits in one file and verifies only the accepted issue':
+    `manual fixes from ${web?'a completed Web review task':'headless Harness'} ignore autoFix and load dependencies into a fresh re-review task on demand`,async t=>{
+  const {initial,pauses,fixScopes,workspaceSessions,dependencySeen,result,execution,originalExecution,reReviewExecution,headers,parent,firstSessionId,secondSessionId,reReviewSnapshot,toolsByChild,final,source,error}=await executeFixture(t,{verifyRepair:true,web,rejectSecond})
   assert.equal(error,undefined)
   const repair=final.repair
   assert.equal(initial.status,'idle');assert.equal(initial.cycles,1);assert.equal(initial.eligibleIds.length,2)
   assert.equal(initial.source,'export function a() { return 2 }\nexport function b() { return 5 }\n')
   const [pause]=pauses
+  assertPreview(pause,initial.source,['export function a() { return 1 }','export function b() { return 4 }'])
   assert.equal(pause.status,'awaiting-review');assert.equal(pause.canReReview,true)
   assert.equal(pause.open,2);assert.equal(pause.verifiers,0);assert.equal(pause.cycles,1);assert.ok(!pause.reReviewTask)
   assert.equal(pause.reviewSessionId,secondSessionId);assert.equal(pause.patchId,reReviewSnapshot)
-  assert.deepEqual(fixScopes,[{sessionId:repair.fixer.childSessionId,issueIds:[result.findings.find(finding=>finding.line===1).consensus.id]}])
+  const accepted=result.findings.find(finding=>finding.line===1).consensus.id,other=result.findings.find(finding=>finding.line===2).consensus.id
+  const selected=rejectSecond?[accepted,other]:[accepted]
+  assert.deepEqual(fixScopes,[{sessionId:repair.fixer.childSessionId,issueIds:selected}])
+  assert.deepEqual(repair.decisions,selected.map(id=>({id,decision:id===accepted?'accept':'reject'})))
+  assert.deepEqual(repair.targetIds,[accepted]);assert.deepEqual(repair.changes[0].issueIds,[accepted])
   assert.equal(repair.status,'needs-review',JSON.stringify(repair));assert.equal(repair.applied,true);assert.equal(repair.pendingConfirmed,1)
   assert.equal(source,'export function a() { return 1 }\nexport function b() { return 5 }\n')
-  assert.equal(repair.outcomes[0].status,'verified-fixed');assert.equal(repair.verifiers.length,3);assert.equal(repair.regression.openFindings,0)
+  assert.equal(repair.outcomes.find(item=>item.id===accepted).status,'verified-fixed');assert.equal(repair.verifiers.length,3);assert.equal(repair.regression.openFindings,0)
   assert.equal(result.findings.find(finding=>finding.line===1).state,'resolved')
   assert.equal(result.findings.find(finding=>finding.line===2).state,'open')
   if(web){
@@ -117,12 +138,14 @@ for(const web of [false,true])test(`manual fixes from ${web?'a completed Web rev
 
 
 test('each manual fix runs validation and waits for a new re-review task even with failures and new confirmed regressions',async t=>{
-  const {pauses,fixScopes,result,headers,cycleExecutions,priorRepair,priorValidation,lastValidation,validationSeen,final,source,parent,error}=await executeFixture(t,true,true)
+  const {pauses,fixScopes,result,headers,cycleExecutions,priorRepair,priorValidation,lastValidation,validationSeen,final,source,parent,error}=await executeFixture(t,{verifyRepair:true,loopScenario:true})
   assert.equal(error,undefined,error)
   const repair=final.repair
   assert.deepEqual(pauses.map(pause=>pause.validation),['fail','pass'])
   assert.deepEqual(pauses.map(pause=>pause.cycles),[1,2])
   assert.deepEqual(pauses.map(pause=>pause.issueIds.length),[1,2])
+  assertPreview(pauses[0],'export function a() { return 2 }\n',['export function a() { return 3 }'])
+  assertPreview(pauses[1],'export function a() { return 3 }\n',['export function a() { return 1 }'],true)
   assert.ok(pauses.every(pause=>pause.canReReview&&pause.status==='awaiting-review'&&!pause.reReviewTask&&!pause.verifiers))
   assert.deepEqual(fixScopes.map(scope=>scope.issueIds.toSorted()),pauses.map(pause=>pause.issueIds.toSorted()))
   assert.equal(repair.status,'completed',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,2)

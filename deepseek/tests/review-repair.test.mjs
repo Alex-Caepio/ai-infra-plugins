@@ -49,7 +49,7 @@ test('preflight rejects a concurrent change and symlink without overwriting exis
   assert.equal(await readFile(external,'utf8'),'Outside')
 })
 
-function fixtureNative({stillPresent=false,oscillate=false}) {
+function fixtureNative({stillPresent=false,oscillate=false,extraFile=false,attempts=[]}) {
   let fixes=0
   return {
     async run({role,evidence,onFinding,onProgress}) {
@@ -70,12 +70,13 @@ function fixtureNative({stillPresent=false,oscillate=false}) {
     async fix({makeFixAssignment,onProgress}) {
       const childSessionId='fixer';onProgress({status:'running',childSessionId})
       const assignment=makeFixAssignment(12000,onProgress),issues=[]
-      for(let page=1;page;){const data=assignment.context(page,'context');issues.push(...data.records.filter(item=>item.type==='confirmed-finding'));page=data.nextPage}
+      for(let page=1;page;){const data=assignment.context(page,'context');issues.push(...data.records.filter(item=>item.type==='confirmed-finding'));attempts.push(...data.records.filter(item=>item.type==='previous-repair-attempt'));page=data.nextPage}
       await assignment.read('a.js',0,'read');fixes++
       if(stillPresent&&fixes>1&&!oscillate){
         assignment.finish({items:issues.map(issue=>({id:issue.id,status:'unresolved',reason:'No further applicable changes'})),summary:'Unable to fix'},'finish')
       }else{
-        assignment.edit({path:'a.js',oldText:'return '+(fixes===1?2:3),newText:'return '+(stillPresent?(fixes===1?3:2):1),issueIds:issues.map(issue=>issue.id)},'edit')
+        assignment.edit({path:'a.js',oldText:'return '+(!stillPresent||fixes===1?2:3),newText:'return '+(stillPresent?(fixes===1?3:2):1),issueIds:issues.map(issue=>issue.id)},'edit')
+        if(extraFile)assignment.create({path:'helper.js',source:'export const result = 1\r\n',issueIds:issues.map(issue=>issue.id)},'create')
         assignment.finish({items:issues.map(issue=>({id:issue.id,status:'addressed',reason:'Updated return'})),summary:'Proposed fix'},'finish')
       }
       return {...assignment.result(),changes:assignment.changes(),childSessionId}
@@ -118,11 +119,32 @@ async function reviewFile(query,path='a.js'){
   }
   assert.fail('Review did not settle.')
 }
-async function fix(query,choose=repair=>repair.eligibleIds){
+async function prepare(query,choose=repair=>repair.eligibleIds){
   const before=await query('repair-report')
   await query('start-repair',{reportId:before.eligibleReportId,issueIds:choose(before)})
+  const ready=await settle(query)
+  assert.equal(ready.status,'awaiting-approval',JSON.stringify(ready))
+  assert.ok(ready.canDecide&&!ready.canStart&&!ready.canReReview)
+  assert.deepEqual(ready.changes,[])
+  return ready
+}
+const identity=ready=>({repairId:ready.id,roundNumber:ready.number})
+const preview=(query,ready,id)=>query('repair-preview',{...identity(ready),issueId:id})
+async function approve(query,ready,accept=()=>true){
+  const decisions=[]
+  for(const proposal of ready.proposals){
+    const {id}=proposal
+    if(!accept(proposal)){decisions.push({id,decision:'reject'});continue}
+    const data=await preview(query,ready,id)
+    assert.equal(data.issueId,id)
+    assert.ok(data.token)
+    assert.deepEqual(data.files.map(file=>file.path),proposal.files.map(file=>file.path))
+    decisions.push({id,decision:'accept',token:data.token})
+  }
+  await query('apply-repair',{...identity(ready),decisions})
   return settle(query)
 }
+async function fix(query,choose){return approve(query,await prepare(query,choose))}
 async function verify(query,waiting){
   assert.equal(waiting.status,'awaiting-review',JSON.stringify(waiting))
   assert.equal(waiting.canReReview,true)
@@ -141,7 +163,18 @@ for(const stillPresent of [false,true])test('explicit repair waits across restar
   await reviewFile(query)
   const report=await query('review-report')
   assert.equal(report.repair.status,'idle');assert.equal(report.repair.eligibleIds.length,1)
-  const waiting=await fix(query)
+  const ready=await prepare(query)
+  assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 2}\n')
+  assert.equal(ready.proposals.length,1)
+  assert.ok(!JSON.stringify(ready).includes('export function'))
+  await assert.rejects(query('start-consensus'),/repair|proposal/i)
+  await assert.rejects(query('start-re-review',identity(ready)),/repair/i)
+  const {id}=ready.proposals[0],draft=await preview(query,ready,id)
+  assert.deepEqual(draft.files[0].diff.rows.map(row=>[row.kind,row.text]),[['removed','export function a(){return 2}'],['added','export function a(){return '+(stillPresent?3:1)+'}']])
+  await service.dispose();service=make();await query('restore')
+  assert.deepEqual(await preview(query,ready,id),draft)
+  const waiting=await approve(query,ready)
+  await assert.rejects(preview(query,ready,id),/proposal|preview/i)
   assert.equal(waiting.applied,true,JSON.stringify(waiting));assert.equal(waiting.canStart,false)
   assert.equal(waiting.fixer.childSessionId,'fixer');assert.deepEqual(waiting.verifiers,[])
   assert.equal((await query('review-report')).automation.cycles.length,1)
@@ -165,6 +198,64 @@ for(const stillPresent of [false,true])test('explicit repair waits across restar
   assert.equal(repairSnapshot.repairSource.sourceReviewId,snapshot.id)
   await service.dispose();service=make();await query('restore')
   const restored=await query('repair-report');assert.equal(restored.pendingConfirmed,repair.pendingConfirmed);assert.deepEqual(restored.rounds,repair.rounds)
+})
+
+test('decisions are bound to an exact preview and discarding leaves a multi-file repair untouched',async t=>{
+  const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
+  const attempts=[]
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({extraFile:true,attempts}),reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
+  t.after(()=>service.dispose())
+  const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  const ready=await prepare(query),id=ready.proposals[0].id
+  await assert.rejects(prepare(query),/discard/i)
+  await assert.rejects(preview(query,ready,'another-finding'),/finding/i)
+  const data=await preview(query,ready,id)
+  assert.deepEqual(data.files.map(file=>[file.path,file.status]),[['a.js','modified'],['helper.js','added']])
+  assert.equal(data.files[1].afterEol,'CRLF')
+  const apply=(round,decisions)=>query('apply-repair',{...identity(round),decisions})
+  const valid={id,decision:'accept',token:data.token}
+  for(const decisions of [[],[valid,valid],[{...valid,id:'unknown'}],[{...valid,decision:'approve'}],[{id,decision:'accept'}],[{...valid,token:'stale'}]]){
+    await assert.rejects(apply(ready,decisions),/accept|decision|preview/i)
+  }
+  const discarded=await approve(query,ready,()=>false)
+  assert.equal(discarded.status,'discarded')
+  assert.ok(discarded.canStart&&!discarded.canReReview&&!discarded.validation&&!discarded.applied)
+  assert.equal(discarded.pendingConfirmed,1)
+  assert.deepEqual(discarded.decisions,[{id,decision:'reject'}])
+  await assert.rejects(apply(ready,[valid]),/preview/i)
+  const next=await prepare(query)
+  assert.deepEqual(attempts,[])
+  assert.equal(next.rounds[0].accepted,0);assert.equal(next.rounds[0].rejected,1)
+  await assert.rejects(apply(next,[valid]),/preview/i)
+  assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 2}\n')
+  await assert.rejects(readFile(join(root,'helper.js')),{code:'ENOENT'})
+  const {token}=await preview(query,next,id)
+  await apply(next,[{id,token,decision:'accept',after:'client input is ignored'}])
+  await assert.rejects(apply(next,[{id,token,decision:'accept'}]),/running|preview/i)
+  const waiting=await settle(query)
+  assert.equal(waiting.status,'awaiting-review',waiting.error)
+  assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 1}\n')
+  assert.equal(await readFile(join(root,'helper.js'),'utf8'),'export const result = 1\r\n')
+})
+
+test('a concurrent workspace change after preview blocks all writes and checks',async t=>{
+  const {root,directory}=await repo(t),project={root,id:createHash('sha256').update(root).digest('hex').slice(0,16)}
+  const service=createCodeReview({ctx:{get:()=>null},binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map'),nativeReview:fixtureNative({extraFile:true}),reviewTasks:taskManager(),runtimeTraces:{},directory:join(directory,'state')})
+  t.after(()=>service.dispose())
+  const snapshot=await service.handle(project,'session',{action:'open',base:'HEAD',head:'work'},signal)
+  const query=(action,fields={})=>service.handle(project,'session',{action,id:snapshot.id,...fields},signal)
+  await reviewFile(query)
+  const ready=await prepare(query)
+  await preview(query,ready,ready.proposals[0].id)
+  await writeFile(join(root,'b.js'),'// External edit\n')
+  const failed=await approve(query,ready)
+  assert.equal(failed.status,'error');assert.match(failed.error,/working tree changed/i)
+  assert.ok(!failed.applied&&!failed.validation&&!failed.canReReview)
+  assert.equal(await readFile(join(root,'a.js'),'utf8'),'export function a(){return 2}\n')
+  assert.equal(await readFile(join(root,'b.js'),'utf8'),'// External edit\n')
+  await assert.rejects(readFile(join(root,'helper.js')),{code:'ENOENT'})
 })
 
 test('manual repair is opt-in and rejects a stale final report without touching newer edits',async t=>{
