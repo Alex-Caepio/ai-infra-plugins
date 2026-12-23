@@ -312,7 +312,10 @@ export function createCodeReview({ ctx, binary, runtimeTraces, taskFor, nativeRe
     const key = project.id + ':' + review.id
     sessions.set(key, review)
     while (sessions.size > 4) {
-      const evictable=[...sessions.keys()].find(candidate=>candidate!==key&&!activeSnapshots.has(candidate)&&![...jobs.values()].some(job=>job.snapshot===candidate&&job.status==='running'))
+      const evictable=[...sessions.keys()].find(candidate=>{
+        const [projectId,reviewId]=candidate.split(':')
+        return candidate!==key&&!activeSnapshots.has(candidate)&&!repair.hasActiveSnapshot(projectId,reviewId)&&![...jobs.values()].some(job=>job.snapshot===candidate&&job.status==='running')
+      })
       if (!evictable) break
       sessions.delete(evictable)
       for (const [id,job] of jobs) if (job.snapshot===evictable&&job.status!=='running') jobs.delete(id)

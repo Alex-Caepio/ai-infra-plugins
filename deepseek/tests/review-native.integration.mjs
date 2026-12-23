@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import test from 'node:test'
 
 const run=promisify(execFile)
-async function executeFixture(t,verifyRepair=false){
+async function executeFixture(t,verifyRepair=false,loopScenario=false){
   const directory=await mkdtemp(join(tmpdir(),'dsh-native-review-')),root=join(directory,'project')
   t.after(()=>rm(directory,{recursive:true,force:true}))
   await mkdir(root)
@@ -17,7 +17,7 @@ async function executeFixture(t,verifyRepair=false){
   await run('git',['-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','-qm','Initial'],options)
   await writeFile(join(root,'a.js'),'export function a() { return 2 }\n')
   const patch=join(directory,'fixture.yml')
-  await writeFile(patch,JSON.stringify([{id:'session-title-llm',disabled:true},{insert:[{id:'review-native-fixture',name:join(import.meta.dirname,'review-native-fixture.mjs'),config:{root,directory,verifyRepair,binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')}}]}]))
+  await writeFile(patch,JSON.stringify([{id:'session-title-llm',disabled:true},{insert:[{id:'review-native-fixture',name:join(import.meta.dirname,'review-native-fixture.mjs'),config:{root,directory,verifyRepair,loopScenario,binary:join(import.meta.dirname,'../../plugins/graph-map/bin/graph-map')}}]}]))
   await run('dsh',['headless','--patch',patch,'--json','Native code review fixture'],options)
   return JSON.parse(await readFile(join(directory,'review-result.json'),'utf8'))
 }
@@ -73,4 +73,21 @@ test('native Fixer applies proposals and verification reviewers reassess the act
   assert.equal(fixer.status,'completed');assert.ok(fixer.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_edit')))
   assert.deepEqual(toolsByChild[fixer.sessionId].sort(),['graph_fix_context','graph_fix_create','graph_fix_edit','graph_fix_finish','graph_fix_read'])
   for(const verifier of repair.verifiers){const child=reReviewExecution.runs.find(run=>run.sessionId===verifier.childSessionId);assert.ok(child);assert.equal(child.status,'completed');assert.ok(child.turns.some(turn=>turn.steps.some(step=>step.name==='graph_review_report')))}
+})
+
+
+test('native review loops until previous confirmed findings and new regressions are verified fixed',async t=>{
+  const {result,headers,cycleExecutions,priorRepair,final,source,parent,error}=await executeFixture(t,true,true)
+  assert.equal(error,undefined,error)
+  const repair=final.repair
+  assert.equal(repair.status,'completed',JSON.stringify(repair));assert.equal(repair.pendingConfirmed,0);assert.equal(repair.verifiedConfirmed,2)
+  assert.equal(repair.rounds.length,2);assert.equal(repair.rounds[0].verified,0);assert.equal(repair.rounds[0].newConfirmed,1);assert.equal(repair.rounds[0].remaining,2);assert.equal(repair.rounds[1].verified,2)
+  assert.equal(source,'export function a() { return 1 }\n')
+  assert.ok(result.findings.every(finding=>finding.state==='resolved'));assert.ok(priorRepair.findings.every(finding=>finding.state==='resolved'))
+  const cycles=final.automation.cycles
+  assert.deepEqual(cycles.map(cycle=>cycle.cycleNumber),[1,2,3]);assert.equal(new Set(cycles.map(cycle=>cycle.reviewSessionId)).size,3)
+  assert.ok(headers.every(header=>!header.isSeeded&&!header.parentSession&&header.id!==parent))
+  assert.equal(repair.rounds[0].fixerSessionId,cycles[0].reviewSessionId);assert.equal(repair.rounds[1].fixerSessionId,cycles[1].reviewSessionId)
+  assert.equal(repair.rounds[0].reReviewTask.reviewSessionId,cycles[1].reviewSessionId);assert.equal(repair.rounds[1].reReviewTask.reviewSessionId,cycles[2].reviewSessionId)
+  assert.ok(cycleExecutions[1].runs.some(run=>run.name.startsWith('fixer-')));assert.ok(cycleExecutions[2].runs.every(run=>!run.name.startsWith('fixer-')))
 })

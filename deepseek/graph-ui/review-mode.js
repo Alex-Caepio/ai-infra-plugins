@@ -674,6 +674,21 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const section=el('section','review-repair-panel')
     section.append(el('strong','','Fix & re-review'),badge(repair.status,repair.status==='completed'?'added':'finding'),el('small','review-muted',repair.phase??''))
     if(repair.error)section.append(el('p','review-muted',repair.error))
+    if(repair.pendingConfirmed!=null){
+      section.append(el('p','',`${repair.verifiedConfirmed??0} verified fixed · ${repair.pendingConfirmed} confirmed findings remaining`))
+      if(repair.rounds?.length){
+        const history=el('details','review-report-audit');history.open=true;history.append(el('summary','','Automatic fix cycles'))
+        for(const round of repair.rounds){
+          const row=el('div','review-report-original');row.append(el('strong','',`Repair ${round.number}`),badge(round.status,round.status==='completed'?'added':'finding'),el('small','review-muted',`${round.verified} verified · ${round.newConfirmed} newly confirmed · ${round.remaining} remaining`))
+          if(round.reReviewTask?.reviewSessionId&&round.reReviewTask.reviewSessionId!==sessionId)row.append(action('Open re-review task',()=>openReviewTask(round.reReviewTask.reviewSessionId),'review-link'))
+          if(round.repairReviewId)row.append(action('Repair diff',run(()=>openReviewSnapshot(round.repairReviewId)),'review-link'))
+          if(round.error)row.append(el('small','review-muted',round.error))
+          history.append(row)
+        }
+        section.append(history)
+      }
+      if(full&&repair.pendingIssues?.length){const pending=el('details','review-report-audit');pending.append(el('summary','','Remaining confirmed findings'));for(const issue of repair.pendingIssues)pending.append(el('p','review-muted',issue.path+' · '+issue.title));section.append(pending)}
+    }
     if(repair.fixer){
       const row=el('div','review-context-run');row.append(badge('Native Fixer','reviewer'),badge(repair.fixer.status,repair.fixer.status==='completed'?'added':'finding'))
       if(repair.fixer.pagesRead!=null)row.append(el('small','review-muted',repair.fixer.pagesRead+' / '+repair.fixer.totalPages+' evidence pages · '+(repair.fixer.plannedFiles??0)+' staged files'))
@@ -684,7 +699,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     if(repair.changes?.length)section.append(el('small','review-muted',repair.changes.length+' applied files · '+repair.changes.map(change=>change.path).join(', ')))
     if(repair.externalChanges?.length)section.append(el('small','review-muted','Concurrent workspace changes · '+repair.externalChanges.join(', ')))
     if(repair.repairReviewId)section.append(action('Open repair diff',run(()=>openReviewSnapshot(repair.repairReviewId))))
-    if(repair.reReviewTask){const cycle=repair.reReviewTask;section.append(el('small','review-muted',`Re-review cycle #${cycle.cycleNumber} · ${cycle.status}`));if(cycle.reviewSessionId&&cycle.reviewSessionId!==sessionId)section.append(action('Open re-review task',()=>openReviewTask(cycle.reviewSessionId)))}
+    if(repair.reReviewTask){const cycle=repair.reReviewTask;section.append(el('small','review-muted',`Re-review cycle #${cycle.cycleNumber} · ${cycle.status}`));if(!repair.rounds?.length&&cycle.reviewSessionId&&cycle.reviewSessionId!==sessionId)section.append(action('Open re-review task',()=>openReviewTask(cycle.reviewSessionId)))}
     if(repair.canCancel)section.append(action('Cancel repair & re-review',run(async()=>{await call('cancel-repair');message('Stopping repair workflow…')})))
     if(repair.verificationScope)section.append(el('small','review-muted',`${repair.verificationScope.selected} / ${repair.verificationScope.total} affected issues · ${repair.verificationScope.skipped} unchanged chains`))
     if(repair.verifiers?.length){
@@ -838,7 +853,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const cacheLabel=el('label','review-check');cacheLabel.append(useCache,' Reuse cached analysis')
     const askRequirements = field('Task requirements (optional)', review.task?.prompt ?? '')
     const autoFix=el('input');autoFix.type='checkbox';autoFix.setAttribute('aria-label','Fix confirmed automatically after review');autoFix.disabled=review.head!=='work'
-    const autoLabel=el('label','review-check');autoLabel.append(autoFix,' Fix confirmed automatically after review')
+    const autoLabel=el('label','review-check');autoLabel.append(autoFix,' Fix confirmed automatically after review and repeat until resolved')
     const evaluate = action('Run AI review', run(async () => {
       const key=review.id+':'+file.path
       reviewing.add(key); evaluate.disabled = true
@@ -1039,7 +1054,7 @@ export function mountReviewMode({ container, get, request, projectId, sessionId,
     const cache=el('input');cache.type='checkbox';cache.checked=config.useCache!==false
     const cacheLabel=el('label','review-check');cacheLabel.append(cache,' Reuse cached dependency and reviewer analysis')
     const autoFix=el('input');autoFix.type='checkbox';autoFix.checked=!!config.autoFix
-    const fixLabel=el('label','review-check');fixLabel.append(autoFix,' Automatically fix confirmed findings and re-review')
+    const fixLabel=el('label','review-check');fixLabel.append(autoFix,' Automatically fix and re-review until confirmed findings are resolved')
     const limit = field('Max changed files per automatic review',String(config.limit),'number'); limit.min='1'; limit.max='10'
     const settings = el('div','review-form')
     settings.append(el('strong','','Automatic task review'),captureLabel,modelsLabel,el('small','review-muted','Every Code Review cycle runs in a fresh native Harness task.'),smartLabel,cacheLabel,fixLabel,limit,
