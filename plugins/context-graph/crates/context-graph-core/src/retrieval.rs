@@ -2781,22 +2781,22 @@ mod query_plan_cache_tests {
             .unwrap();
         let text = format!("mapped_commit: {base_commit}\nmapped_scope: README.md\n");
 
-        // Capture settled timestamp beyond MAP_DRIFT_RACY_NS.
-        let (_, stamp) = capture_map_drift_stamp(&dir, i128::MAX / 2).expect("git stamp");
-        let max_mtime = [
-            stamp.head.mtime_ns,
-            stamp.ref_target.as_ref().map_or(0, |s| s.mtime_ns),
-            stamp.packed_refs.mtime_ns,
-            stamp.reftable.mtime_ns,
-            stamp.index.mtime_ns,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
+        // Git can rename a lockfile after writing it. Its ctime then exceeds
+        // its mtime, and stat_git_file_settled checks both timestamps.
+        let last_git_change = || {
+            let (_, stamp) = capture_map_drift_stamp(&dir, i128::MAX / 2).expect("git stamp");
+            [stamp.head, stamp.packed_refs, stamp.reftable, stamp.index]
+                .into_iter()
+                .chain(stamp.ref_target)
+                .map(|file| file.mtime_ns.max(file.ctime_ns))
+                .max()
+                .unwrap()
+        };
+        let settled_at = last_git_change() + MAP_DRIFT_RACY_NS;
 
         let before = map_drift_git_calls().load(std::sync::atomic::Ordering::Relaxed);
         // Inside RACY_NS window -> never populates or hits cache.
-        let racy_now = max_mtime + MAP_DRIFT_RACY_NS - 1;
+        let racy_now = settled_at - 1;
         assert_eq!(map_drift_with_now(&ctx, &text, racy_now).unwrap(), Some(1));
         assert_eq!(map_drift_with_now(&ctx, &text, racy_now).unwrap(), Some(1));
         assert_eq!(
@@ -2805,7 +2805,7 @@ mod query_plan_cache_tests {
         );
 
         // Outside RACY_NS window -> 1st call runs git, 2nd call hits cache (0 git calls).
-        let settled_now = max_mtime + MAP_DRIFT_RACY_NS + 10;
+        let settled_now = settled_at + 10;
         assert_eq!(
             map_drift_with_now(&ctx, &text, settled_now).unwrap(),
             Some(1)
@@ -2827,17 +2827,9 @@ mod query_plan_cache_tests {
         std::fs::write(dir.join("README.md"), "v3\n").unwrap();
         run_git(&["add", "README.md"]);
         run_git(&["commit", "-m", "third"]);
-        let (_, stamp2) = capture_map_drift_stamp(&dir, i128::MAX / 2).expect("stamp2");
-        let max2 = [
-            stamp2.head.mtime_ns,
-            stamp2.ref_target.as_ref().map_or(0, |s| s.mtime_ns),
-            stamp2.index.mtime_ns,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
+        let settled_after_commit = last_git_change() + MAP_DRIFT_RACY_NS + 10;
         assert_eq!(
-            map_drift_with_now(&ctx, &text, max2 + MAP_DRIFT_RACY_NS + 10).unwrap(),
+            map_drift_with_now(&ctx, &text, settled_after_commit).unwrap(),
             Some(2)
         );
         assert_eq!(
