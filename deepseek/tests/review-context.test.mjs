@@ -177,7 +177,7 @@ test('automatic task review uses dependency source captured at the dirty task bo
   }}}}:undefined}
   const service=createCodeReview({ctx,nativeReview:fixtureNative(ctx),binary,runtimeTraces:{},taskFor:async()=>({task}),directory:join(dir,'state')})
   t.after(async()=>{await service.dispose();await rm(dir,{recursive:true,force:true})})
-  await service.handle(project,'session',{action:'settings',capture:true,models:true,limit:1},signal)
+  await service.handle(project,'session',{action:'settings',capture:true,models:true,limit:1,smartReview:false,separateTask:false},signal)
   await writeFile(join(root,'b.js'),"import { a } from './a.js'\nexport function b(){return a()+27}\n")
   await service.beginTask(project,'session',1,signal)
   await writeFile(join(root,'a.js'),'export function a(){return 2}\n')

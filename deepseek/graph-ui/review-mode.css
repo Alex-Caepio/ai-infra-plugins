@@ -134,3 +134,6 @@
 
 .review-repair-panel { display:grid; gap:7px; padding:8px; border:1px solid var(--line); border-left:3px solid var(--review-green); border-radius:6px; overflow-wrap:anywhere; }
 .review-repair-panel .review-context-run { margin:2px 0; }
+
+.review-automation-panel { display:grid;gap:6px;padding:8px;border:1px solid var(--line);border-left:3px solid var(--purple);border-radius:6px;overflow-wrap:anywhere; }
+.review-file > .review-badge { justify-self:start; }

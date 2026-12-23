@@ -60,7 +60,7 @@ test('native Fixer applies proposals and verification reviewers reassess the act
   assert.equal(source,'export function a() { return 1 }\n')
   assert.equal(repair.outcomes[0].status,'verified-fixed');assert.equal(repair.verifiers.length,3);assert.equal(repair.regression.openFindings,0)
   assert.equal(result.findings[0].state,'resolved')
-  assert.equal(execution.count,11,JSON.stringify(execution.runs.map(run=>({name:run.name,status:run.status}))))
+  assert.equal(execution.count,6+repair.verifiers.length+repair.regression.plan.plannedCalls,JSON.stringify(execution.runs.map(run=>({name:run.name,status:run.status}))))
   const fixer=execution.runs.find(run=>run.sessionId===repair.fixer.childSessionId)
   assert.equal(fixer.status,'completed');assert.ok(fixer.turns.some(turn=>turn.steps.some(step=>step.name==='graph_fix_edit')))
   assert.deepEqual(toolsByChild[fixer.sessionId].sort(),['graph_fix_context','graph_fix_create','graph_fix_edit','graph_fix_finish','graph_fix_read'])
