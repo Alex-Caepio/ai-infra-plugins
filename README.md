@@ -1,5 +1,7 @@
 # ai-infra-plugins
 
+[![CI](https://github.com/Alex-Caepio/ai-infra-plugins/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Alex-Caepio/ai-infra-plugins/actions/workflows/ci.yml)
+
 Standalone, cross-platform **Claude Code (`2.1.278`+)**, **Codex CLI (`0.169.0`)**, **Google Antigravity Extensions**, **DeepSeek Harness (`0.3.0-rc.4`)**, and **Claude Desktop (`.mcpb`)** plugin suite & marketplace extracted from `AI-Infrastructure` (`PR #98–#112`).
 
 Every plugin in `./plugins/` and native extension in `./antigravity/` is self-contained (zero path/runtime dependencies back to `AI-Infrastructure`, zero `target/` or root `CLAUDE.md`), ships stripped Linux x86_64 Rust binaries in `bin/`, exposes a stdio JSON-RPC `2025-06-18` MCP server (`<bin> mcp`), and shares uniform `plugin-cwd` guardrails across Claude, Codex, and Antigravity (`~/.gemini/config/plugins/<name>/`).
@@ -138,6 +140,22 @@ codex plugin list --json
 
 # Stdio MCP JSON-RPC 2.0 handshake + tool discovery (80 tools on ai-infra-mod)
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | ./plugins/ai-infra-mod/bin/ai-infra-mod mcp
+```
+
+## Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual runs from **Actions → CI → Run workflow**. The Linux x86-64 jobs run independently.
+
+- **Marketplaces and packages** checks JSON, plugin names, versions and MCP commands across the four catalogs. It builds Antigravity ZIPs and checks the archives and the bundled Claude Desktop package.
+- **DeepSeek Harness** checks scripts and runs the [unit and integration tests](deepseek/README.md#сборка-и-тестирование) with temporary profiles and scripted model responses. No API keys are needed.
+- **Rust** runs `cargo test --workspace --locked` for each plugin and compiles the Graph Map and System Orchestration UIs for WebAssembly. A failure in one plugin leaves the others running.
+
+To reproduce the packaging checks from the repository root, use a temporary output directory.
+
+```bash
+dist="$(mktemp -d)"
+./antigravity/build-antigravity.sh --dist-dir "$dist"
+python3 .github/scripts/check-packages.py "$dist"
 ```
 
 ## Building All 7 Plugins from Source

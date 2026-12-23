@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  packages:
+    name: Marketplaces and packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build Antigravity extensions
+        run: |
+          bash -n antigravity/build-antigravity.sh
+          ./antigravity/build-antigravity.sh --dist-dir "$RUNNER_TEMP/antigravity"
+      - name: Check manifests, MCP commands and archive contents
+        run: python3 .github/scripts/check-packages.py "$RUNNER_TEMP/antigravity"
+
+  deepseek:
+    name: DeepSeek Harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+      - name: Check scripts and telemetry runtimes
+        run: |
+          git ls-files -z '*.js' '*.mjs' '*.cjs' | xargs -0 -n1 node --check
+          python3 -c 'import sqlite3'
+          php -l deepseek/graph-ui/telemetry-php.php
+          php -l deepseek/graph-ui/telemetry-php-router.php
+      - name: Install Harness CLI and pnpm outside the checkout
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ci-tools" --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.4 pnpm@10.34.10
+          echo "$RUNNER_TEMP/ci-tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Run unit and integration tests with isolated Harness profiles
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: node --test --test-concurrency=2 deepseek/tests/*.test.mjs deepseek/tests/*.integration.mjs
+
+  rust:
+    name: Rust / ${{ matrix.plugin }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin:
+          - agent-guardrails
+          - ai-infra-mod
+          - context-graph
+          - graph-map
+          - skill-foundry
+          - skillcache
+          - system-orchestration
+        include:
+          - plugin: graph-map
+            ui: graph-map-ui
+          - plugin: system-orchestration
+            ui: orch-ui
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.build/target
+    defaults:
+      run:
+        working-directory: plugins/${{ matrix.plugin }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: plugins/${{ matrix.plugin }} -> ../../.build/target
+          key: ${{ matrix.plugin }}
+      - name: Run workspace and documentation tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --workspace --locked
+      - name: Compile the browser UI for WebAssembly
+        if: matrix.ui
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --locked --target wasm32-unknown-unknown --package "${{ matrix.ui }}"
