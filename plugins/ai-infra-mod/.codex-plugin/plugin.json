@@ -1,7 +1,7 @@
 {
   "name": "ai-infra-mod",
   "version": "0.2.0",
-  "description": "Unified AI Infrastructure suite combining code graph mapping, multi-agent & Omnigraph orchestration, context/memory graph continuity, skill foundry, execution guardrails, and sandboxed SkillCache trace compilation",
+  "description": "Unified AI Infrastructure suite for code graphs, multi-agent orchestration, context memory, skill engineering, guardrails, SkillCache and LangGraph agent generation",
   "author": {
     "name": "Alex-Caepio",
     "url": "https://github.com/Alex-Caepio/ai-infra-mod"
@@ -18,6 +18,7 @@
     "skill-foundry",
     "skillcache",
     "guardrails",
+    "langgraph",
     "mcp"
   ],
   "skills": "./skills/",
@@ -25,8 +26,8 @@
   "hooks": "./hooks/codex-hooks.json",
   "interface": {
     "displayName": "AI Infrastructure Mod",
-    "shortDescription": "Unified code graph, orchestration, context & Omnigraph memory, skill foundry, SkillCache, and guardrails",
-    "longDescription": "All-in-one dual-compatible engineering suite providing 80 MCP tools across 13-language dependency mapping, multi-service & Omnigraph orchestration, SQLite+Markdown context graphs, skill evaluation/vetting, sandboxed SkillCache compilation, and POSIX AST safety guardrails.",
+    "shortDescription": "Code graphs, orchestration, memory, skills, guardrails and LangGraph Builder",
+    "longDescription": "Use 86 MCP tools to map dependencies, orchestrate work, retrieve project memory, develop and validate skills, run SkillCache, apply guardrails and create resumable Python agents with LangGraph.",
     "developerName": "Alex-Caepio",
     "category": "Coding",
     "capabilities": [
@@ -40,7 +41,7 @@
     "defaultPrompt": [
       "Run /mod-status or /mod-autopilot on this repository",
       "Analyze code impact and test reach before editing",
-      "Verify shell commands, architectural boundaries, and portable context memory"
+      "Build a LangGraph agent with parallel reviewers and human approval"
     ]
   }
 }

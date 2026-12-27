@@ -7,12 +7,12 @@
     {
       "name": "ai-infra-mod",
       "version": "0.2.0",
-      "description": "Unified AI Infrastructure suite combining all 6 engines (80 MCP tools): 13-language code graph mapping, multi-service & Omnigraph orchestration, SQLite context memory, skill foundry, POSIX AST safety guardrails, and sandboxed SkillCache compilation.",
+      "description": "Unified AI Infrastructure suite combining all 7 engines (86 MCP tools): 13-language code graph mapping, multi-service & Omnigraph orchestration, SQLite context memory, skill foundry, POSIX AST safety guardrails, sandboxed SkillCache compilation, and LangGraph agent generation.",
       "category": "development",
       "source": {
         "source": "url",
-        "url": "https://github.com/Alex-Caepio/ai-infra-plugins/releases/download/antigravity-v0.2.0/ai-infra-mod-antigravity.zip",
-        "sha256": "cf2051e4a184ae27531bcd81dea4c744dd3602a8d27c634ead8903ba23801766"
+        "url": "https://github.com/Alex-Caepio/ai-infra-plugins/releases/download/antigravity-v0.2.1/ai-infra-mod-antigravity.zip",
+        "sha256": "65a4d0c01bc325f864ba29b5acbb1b4d8c9aa84ad913685dc8a832bd22df49cd"
       }
     },
     {
@@ -79,6 +79,17 @@
         "source": "url",
         "url": "https://github.com/Alex-Caepio/ai-infra-plugins/releases/download/antigravity-v0.2.0/skillcache-antigravity.zip",
         "sha256": "72720d7a1836cfad180c471a0a3f8acb505acbedb60d329aa1eff4d4ef44705d"
+      }
+    },
+    {
+      "name": "langgraph-builder",
+      "version": "0.2.0",
+      "description": "Generate standalone Python LangGraph agents with bounded tool loops, parallel review subgraphs, human approval, SQLite or a PostgreSQL queue with resumable workers.",
+      "category": "development",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/Alex-Caepio/ai-infra-plugins/releases/download/antigravity-v0.2.1/langgraph-builder-antigravity.zip",
+        "sha256": "bb436ed015718399e035ac2ae10e1725802e5187d003e54a9020d6a71f3d0063"
       }
     }
   ]

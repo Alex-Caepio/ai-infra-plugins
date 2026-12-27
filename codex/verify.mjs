@@ -10,7 +10,7 @@ const captureEvents = [
 ]
 const expectedSkills = [
   'ai-infra-autopilot','code-graph-intelligence','context-memory-transfer','execution-safety-guardrails',
-  'graph-map','multi-agent-orchestration','skill-engineering-suite','skillcache-compiler',
+  'graph-map','multi-agent-orchestration','skill-engineering-suite','skillcache-compiler','build-langgraph-agent',
   ...['autopilot','context','cost','export','guard','import','map','omnigraph','plan','skillcache','status','vet'].map(id=>'mod-'+id),
 ]
 
@@ -27,7 +27,7 @@ async function mcp(client,name,required,count) {
     }
     cursor = page.nextCursor
   } while (cursor)
-  return {name,tools:tools.size,ok:!failed && tools.size>=count && tools.has(required)}
+  return {name,tools:tools.size,ok:!failed && tools.size>=count && required.every(tool=>tools.has(tool))}
 }
 
 // Use ordinary profile discovery, without thread/start, a prompt, or any
@@ -49,7 +49,11 @@ export async function verify({root=process.cwd(),command=process.env.CODEX_CLI |
     const trusted = hooks.filter(h=>['trusted','managed'].includes(h.trustStatus)).length
     result.skills = {enabled:skills.length,missing:expectedSkills.filter(id=>!skills.includes(id))}
     result.hooks = {total:hooks.length,disabled:hooks.filter(h=>!h.enabled).length,trusted,missingCaptureEvents:missing}
-    result.mcp = [await mcp(client,'ai-infra-mod','mod_status',80),await mcp(client,'graph-map-codex','graph_map_open',1)]
+    result.mcp = [
+      await mcp(client,'ai-infra-mod',['mod_status','langgraph_plan','langgraph_create','langgraph_check',
+        'langgraph_project_plan','langgraph_project_create','langgraph_project_inspect'],86),
+      await mcp(client,'graph-map-codex',['graph_map_open'],1),
+    ]
     result.needsHookTrust = trusted < hooks.length
     result.complete = !result.skills.missing.length && !missing.length && !result.hooks.disabled &&
       hooks.length>=20 && result.mcp.every(server=>server.ok)

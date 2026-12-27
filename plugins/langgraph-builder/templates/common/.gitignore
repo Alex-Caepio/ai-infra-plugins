@@ -1,0 +1,11 @@
+.venv/
+.agent-data/
+__pycache__/
+*.pyc
+*.egg-info/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+*.log

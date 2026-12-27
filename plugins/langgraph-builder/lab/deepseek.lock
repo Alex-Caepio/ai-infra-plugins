@@ -1,0 +1,6 @@
+jiter==0.21.0
+langchain-deepseek==1.2.1
+langchain-openai==1.8.11
+openai==3.76.1
+regex==2026.12.19
+tiktoken==0.14.0

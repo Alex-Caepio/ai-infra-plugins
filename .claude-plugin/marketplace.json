@@ -73,8 +73,18 @@
       "category": "development"
     },
     {
+      "name": "langgraph-builder",
+      "description": "Generate standalone Python LangGraph agents with bounded tool loops, parallel review subgraphs, human approval, SQLite or a PostgreSQL queue with resumable workers.",
+      "version": "0.2.0",
+      "author": {
+        "name": "AI-Infrastructure Contributors"
+      },
+      "source": "./plugins/langgraph-builder",
+      "category": "development"
+    },
+    {
       "name": "ai-infra-mod",
-      "description": "Unified AI Infrastructure suite combining all 6 engines (graph-map, orchestration/Omnigraph, context-graph, skill-foundry, agent-guardrails, skillcache) with 80 MCP tools, 9 hooks, and .mcpb Desktop Extension.",
+      "description": "Unified AI Infrastructure suite with 7 engines and 86 MCP tools for code graphs, orchestration, context memory, skills, guardrails, SkillCache and LangGraph agents.",
       "version": "0.2.0",
       "author": {
         "name": "Alex-Caepio",

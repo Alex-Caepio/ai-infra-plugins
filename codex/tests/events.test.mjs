@@ -149,6 +149,16 @@ test('Codex subagent hooks bind the execution tree to the parent tool call',asyn
   assert.equal(worker.filter(e=>e.type==='assistant/message').length,1)
 })
 
+test('Codex normalizes LangGraph tool names without recording the agent spec', t=>{
+  const {root,hook}=fixture(t)
+  const payload=safeHook(hook('PreToolUse',{
+    tool_name:'mcp__plugin_langgraph_builder_langgraph_builder__langgraph_plan',
+    tool_use_id:'plan',tool_input:{spec:{goal:'private'}},
+  }),root)
+  assert.equal(payload.tool_name,'mcp__langgraph-builder__langgraph_plan')
+  assert.ok(!JSON.stringify(payload).includes('private'))
+})
+
 test('Codex MCP aliases yield only typed module facts while their parent call is active',async t=>{
   const {root,hook,events,record,emit,emitted}=fixture(t)
   await record('UserPromptSubmit')

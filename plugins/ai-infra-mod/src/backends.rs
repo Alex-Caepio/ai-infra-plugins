@@ -12,16 +12,18 @@ pub enum BackendKind {
     Skill,
     Guard,
     SkillCache,
+    LangGraph,
 }
 
 impl BackendKind {
-    pub const ALL: [BackendKind; 6] = [
+    pub const ALL: [BackendKind; 7] = [
         BackendKind::Graph,
         BackendKind::Orch,
         BackendKind::Context,
         BackendKind::Skill,
         BackendKind::Guard,
         BackendKind::SkillCache,
+        BackendKind::LangGraph,
     ];
 
     pub fn id(self) -> &'static str {
@@ -32,6 +34,7 @@ impl BackendKind {
             BackendKind::Skill => "skill-foundry",
             BackendKind::Guard => "agent-guardrails",
             BackendKind::SkillCache => "skillcache",
+            BackendKind::LangGraph => "langgraph-builder",
         }
     }
 
@@ -43,6 +46,7 @@ impl BackendKind {
             BackendKind::Skill => "skill",
             BackendKind::Guard => "guard",
             BackendKind::SkillCache => "skillcache",
+            BackendKind::LangGraph => "langgraph",
         }
     }
 
@@ -54,6 +58,7 @@ impl BackendKind {
             BackendKind::Skill => "skill-foundry",
             BackendKind::Guard => "guardrails",
             BackendKind::SkillCache => "skillcache-engine",
+            BackendKind::LangGraph => "langgraph-builder",
         };
         if cfg!(windows) {
             match self {
@@ -63,6 +68,7 @@ impl BackendKind {
                 BackendKind::Skill => "skill-foundry.exe",
                 BackendKind::Guard => "guardrails.exe",
                 BackendKind::SkillCache => "skillcache-engine.exe",
+                BackendKind::LangGraph => "langgraph-builder.exe",
             }
         } else {
             base

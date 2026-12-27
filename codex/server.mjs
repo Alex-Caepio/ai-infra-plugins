@@ -16,6 +16,9 @@ import { installCorrelation } from './correlation.mjs'
 const token = () => randomBytes(32).toString('base64url')
 const web = join(import.meta.dirname,'web')
 const files = new Map([['/',['index.html','text/html']],['/app.js',['app.js','text/javascript']],['/app.css',['app.css','text/css']]])
+for (const name of ['lab.mjs', 'application.mjs', 'application-camera.mjs', 'application-follow.mjs', 'application-replay.mjs', 'application-rag.mjs', 'application-rag-inspector.mjs', 'architecture-catalog.mjs', 'architecture-explorer.mjs', 'architecture-runtime.mjs', 'flow.mjs', 'flow-debug.mjs', 'flow-state.mjs', 'flow-access.mjs', 'flow-changes.mjs', 'flow-sync.mjs', 'flow-preview.mjs', 'project-code.mjs', 'syntax.mjs', 'diagram.mjs', 'lessons.mjs', 'lab-style.mjs', 'builder-theme.mjs']) {
+  files.set('/'+name, ['../../deepseek/module-ui/'+name, 'text/javascript'])
+}
 const prefix = '/api/codex/'
 const catalog = visualCatalog(Object.keys(modules))
 const signin = '<!doctype html><meta charset="utf-8"><title>Graph Map · Codex</title><p>Opening Graph Map…</p><script src="/sign-in.js"></script>'

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "langgraph-builder": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/langgraph-builder",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

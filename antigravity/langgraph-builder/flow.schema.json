@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Схема агента LangChain и LangGraph",
+  "description": "Версия 1. Формат черновика. Перед генерацией требуется проверка связности, типов узлов, портов и маршрутов.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["flow_version", "name", "nodes", "edges", "layout"],
+  "properties": {
+    "flow_version": { "const": 1 },
+    "state_fields": {
+      "description": "Дополнительные поля State в agent/state.py. Без пользовательских полей свойство отсутствует.",
+      "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+      "items": { "$ref": "#/$defs/stateField" }
+    },
+    "state_access": {
+      "description": "Чтение и запись State по ID узла. Для функций Python и роутеров inferred отмечает результат статического анализа. Явные правила из STATE_ACCESS имеют приоритет.",
+      "type": "object", "minProperties": 1, "maxProperties": 100,
+      "propertyNames": { "$ref": "#/$defs/id" },
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "required": ["reads", "writes"],
+        "properties": {
+          "reads": { "$ref": "#/$defs/stateNames" },
+          "writes": { "$ref": "#/$defs/stateNames" },
+          "inferred": { "const": true, "description": "Поля получены из функции Python. Список не ограничивает её выполнение." }
+        }
+      }
+    },
+    "max_iterations": {
+      "description": "Сколько раз за один запуск можно выполнить каждый блок схемы, включая первое посещение. У цикла должен быть путь к блоку «Ответ».",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "default": 10
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "nodes": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/node" }
+    },
+    "edges": {
+      "type": "array",
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/edge" }
+    },
+    "layout": {
+      "description": "Координаты левого верхнего угла блоков на холсте в масштабе 100 %. Ключом служит id узла.",
+      "type": "object",
+      "maxProperties": 100,
+      "propertyNames": { "$ref": "#/$defs/id" },
+      "additionalProperties": { "$ref": "#/$defs/position" }
+    }
+  },
+  "$defs": {
+    "stateNames": {
+      "description": "Объявленные поля State, question и text. Встроенные узлы записывают дополнительные данные в пользовательские поля. У роутера список writes пуст.",
+      "type": "array", "maxItems": 66, "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$", "maxLength": 64 }
+    },
+    "stateField": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "type", "reducer"],
+      "properties": {
+        "name": {
+          "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$", "maxLength": 64,
+          "not": { "enum": ["ticket_id", "question", "text", "revision", "visits", "iteration", "fork", "branch", "branch_path", "branches", "branch_states", "review", "last_resume_id", "route", "status", "reason", "trace", "metadata", "interrupt_id", "constructor", "prototype", "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"] }
+        },
+        "type": { "enum": ["str", "int", "float", "bool", "list", "list[str]", "list[int]", "list[float]", "list[dict]", "list[AnyMessage]", "dict", "dict[str, str]", "dict[str, int]", "dict[str, float]", "dict[str, bool]"] },
+        "reducer": { "enum": ["replace", "add", "merge", "add_messages"] }
+      },
+      "oneOf": [
+        { "properties": { "reducer": { "const": "replace" }, "type": { "not": { "const": "list[AnyMessage]" } } } },
+        { "properties": { "reducer": { "const": "add_messages" }, "type": { "enum": ["list", "list[AnyMessage]"] } } },
+        { "properties": { "reducer": { "const": "add" }, "type": { "enum": ["str", "int", "float", "list", "list[str]", "list[int]", "list[float]", "list[dict]"] } } },
+        { "properties": { "reducer": { "const": "merge" }, "type": { "pattern": "^dict" } } }
+      ]
+    },
+    "id": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "text": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 2000,
+      "not": { "pattern": "\\u0000" }
+    },
+    "callable": {
+      "type": "string",
+      "description": "Имя функции Python или lambda для существующего выражения в agent/graph.py.",
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z_][a-zA-Z_0-9]*(?:\\.[a-zA-Z_][a-zA-Z_0-9]*)*$",
+      "not": { "anyOf": [
+        { "pattern": "[\\r\\n]" },
+        { "pattern": "^(step|graph|configure|build_graph|START|END|StateGraph|State|Request|TEMPLATE|MAX_TEXT|MAX_ITERATIONS|STATE_ACCESS|_state_input|_state_output|_state_access|_message_update|_step|_route|_parallel_groups|_nested_groups|_branch_approval|_branch_gate|_apply_review|_merge_updates|_split|_join|_join_fields|_branch_fields|_INTERNAL|_builtin_route|_bind|_Bindings|_python_step|_asyncio|_inspect|_partial|_execute|_limits|_preview)(\\.|$)" },
+        { "pattern": "(^|\\.)(False|None|True|and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|nonlocal|not|or|pass|raise|return|try|while|with|yield)(\\.|$)" },
+        { "pattern": "^lambda\\.|\\.lambda(\\.|$)" }
+      ] }
+    },
+    "branch": {
+      "$ref": "#/$defs/id",
+      "not": { "enum": ["model", "tool"] }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "label", "config"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "type": "string" },
+        "label": { "$ref": "#/$defs/text", "maxLength": 80 },
+        "config": { "type": "object" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": { "enum": ["start", "end"] },
+            "config": { "type": "object", "additionalProperties": false }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "python" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action"],
+              "properties": { "action": { "$ref": "#/$defs/callable" } }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "router" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["router", "branches"],
+              "properties": {
+                "router": { "$ref": "#/$defs/callable" },
+                "branches": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/branch" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "fork" },
+            "config": {
+              "description": "Укажите от двух до восьми веток в порядке объединения результатов.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["branches"],
+              "properties": {
+                "branches": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/branch", "not": { "enum": ["next", "exhausted"] } }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "join" },
+            "config": {
+              "description": "Дождаться всех веток разветвления, затем соединить результаты или выбрать первый либо последний.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["merge"],
+              "properties": { "merge": { "enum": ["join", "first", "last"] } }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "agent" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["instructions", "max_rounds"],
+              "properties": {
+                "instructions": { "$ref": "#/$defs/text" },
+                "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "loop" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["instructions", "max_rounds", "iterations", "until"],
+              "properties": {
+                "instructions": { "$ref": "#/$defs/text" },
+                "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 },
+                "iterations": { "type": "integer", "minimum": 1, "maximum": 5 },
+                "until": { "$ref": "#/$defs/text", "maxLength": 128 }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "parallel" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["instructions", "max_rounds", "second_instructions", "merge"],
+              "properties": {
+                "instructions": { "$ref": "#/$defs/text" },
+                "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 },
+                "second_instructions": { "$ref": "#/$defs/text" },
+                "merge": { "enum": ["join", "first", "last"] }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "subgraph" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["instructions", "max_rounds", "second_instructions"],
+              "properties": {
+                "instructions": { "$ref": "#/$defs/text" },
+                "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 },
+                "second_instructions": { "$ref": "#/$defs/text" }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "model" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["provider", "model"],
+              "properties": {
+                "provider": { "enum": ["fake", "deepseek", "openai", "chat"] },
+                "model": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$",
+                  "not": { "pattern": "[\\r\\n]" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "tool" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name"],
+              "properties": { "name": { "enum": ["lookup", "calculator"] } }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "approval" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["prompt"],
+              "properties": { "prompt": { "$ref": "#/$defs/text" } }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "condition" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["field", "operator", "value"],
+              "properties": {
+                "field": { "enum": ["question", "text"] },
+                "operator": { "enum": ["contains", "equals"] },
+                "value": { "$ref": "#/$defs/text", "maxLength": 512 }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": { "const": "prompt" },
+            "config": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["template"],
+              "properties": { "template": { "$ref": "#/$defs/text" } }
+            }
+          }
+        }
+      ]
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "out", "to", "in"],
+      "properties": {
+        "from": { "$ref": "#/$defs/id" },
+        "out": { "type": "string" },
+        "to": { "$ref": "#/$defs/id" },
+        "in": { "type": "string" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "out": { "$ref": "#/$defs/branch" },
+            "in": { "const": "flow" }
+          }
+        },
+        { "properties": { "out": { "const": "model" }, "in": { "const": "model" } } },
+        { "properties": { "out": { "const": "tool" }, "in": { "const": "tool" } } }
+      ]
+    },
+    "position": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number", "minimum": -100000, "maximum": 100000 },
+        "y": { "type": "number", "minimum": -100000, "maximum": 100000 }
+      }
+    }
+  }
+}

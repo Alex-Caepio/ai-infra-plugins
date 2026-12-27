@@ -1,0 +1,18 @@
+{
+  "name": "langgraph-builder",
+  "version": "0.2.0",
+  "description": "Generate standalone Python LangGraph agents with bounded tool loops, parallel review subgraphs, human approval, SQLite or a PostgreSQL queue with resumable workers.",
+  "author": {
+    "name": "AI-Infrastructure Contributors"
+  },
+  "homepage": "https://github.com/Alex-Caepio/ai-infra-plugins/tree/main/plugins/langgraph-builder",
+  "repository": "https://github.com/Alex-Caepio/ai-infra-plugins",
+  "displayName": "LangGraph Builder",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Build a LangGraph agent with read-only tools for this project",
+    "Plan a review team with human approval and resumable checkpoints",
+    "Check an existing generated agent for missing or changed files"
+  ],
+  "disabled": true
+}

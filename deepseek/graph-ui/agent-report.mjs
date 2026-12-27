@@ -55,11 +55,12 @@ const modules = [
   ['agent-guardrails', /^guardrails_/],
   ['skill-foundry', /^skill_/],
   ['skillcache', /^skillcache_/],
+  ['langgraph-builder', /^langgraph_/],
   ['graph-map', /^graph_/],
 ]
 function moduleOf(step) {
   if (step.kind === 'subagent') return 'system-orchestration'
-  const match = /^mcp__(ai-infra-mod|graph-map|agent-guardrails|system-orchestration|context-graph|skill-foundry|skillcache)__(.+)$/.exec(step.name)
+  const match = /^mcp__(ai-infra-mod|graph-map|agent-guardrails|system-orchestration|context-graph|skill-foundry|skillcache|langgraph-builder)__(.+)$/.exec(step.name)
   if (!match) return
   return match[1] === 'ai-infra-mod' ? modules.find(([, pattern]) => pattern.test(match[2]))?.[0] : match[1]
 }

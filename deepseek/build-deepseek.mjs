@@ -12,6 +12,29 @@ import catalog from './marketplace.json' with { type: 'json' }
 import { stageGraphAssets } from './graph-assets.mjs'
 import { buildSkills } from './skills.mjs'
 import { modules, visualCatalog } from './module-ui/catalog.mjs'
+import { createFlowDebugger, debugStyle } from './module-ui/flow-debug.mjs'
+import { accessStyle, validStateAccess, stateAccessEditor } from './module-ui/flow-access.mjs'
+import { changesStyle, stateChanges } from './module-ui/flow-changes.mjs'
+import { stateStyle, stateFieldSchema, validStateFields, createStateEditor } from './module-ui/flow-state.mjs'
+import { createFlowSync } from './module-ui/flow-sync.mjs'
+import { feedbackEdges, renderFlowPreview } from './module-ui/flow-preview.mjs'
+import { mountFlow } from './module-ui/flow.mjs'
+import { syntaxTokens } from './module-ui/syntax.mjs'
+import { renderSource, openProjectCode, projectCodeStyle } from './module-ui/project-code.mjs'
+import { mountLab } from './module-ui/lab.mjs'
+import { mountApplication, applicationStyle } from './module-ui/application.mjs'
+import { createApplicationCamera } from './module-ui/application-camera.mjs'
+import { createApplicationFollow } from './module-ui/application-follow.mjs'
+import { createRagInspector, ragInspectorStyle } from './module-ui/application-rag-inspector.mjs'
+import { createApplicationRag, applicationRagStyle } from './module-ui/application-rag.mjs'
+import { architectureCatalog } from './module-ui/architecture-catalog.mjs'
+import { architectureStyle, createArchitectureExplorer, architectureObservations } from './module-ui/architecture-explorer.mjs'
+import { createRuntimeArchitecture } from './module-ui/architecture-runtime.mjs'
+import { createApplicationReplay } from './module-ui/application-replay.mjs'
+import { labDiagram } from './module-ui/diagram.mjs'
+import { lessons, explainStep } from './module-ui/lessons.mjs'
+import { builderTheme } from './module-ui/builder-theme.mjs'
+import { labStyle } from './module-ui/lab-style.mjs'
 
 const source = import.meta.dirname
 const repo = resolve(source, '..')
@@ -109,20 +132,37 @@ function stage(id, dir) {
   if (moduleIds.length) {
     const web = join(dir, 'module-ui')
     mkdirSync(web)
-    for (const file of ['entry.mjs', 'host.mjs', 'catalog.mjs']) {
+    for (const file of ['entry.mjs', 'host.mjs', 'catalog.mjs', 'provider.mjs', 'mentor.mjs', 'flow-live.mjs', 'application-jobs.mjs']) {
       copyFileSync(join(source, 'module-ui', file), join(web, file))
     }
     const client = readFileSync(join(source, 'module-ui/client.js.in'), 'utf8')
       .replace('MODULE_CATALOG', JSON.stringify(visualCatalog(moduleIds)))
+      .replace('/* LANGGRAPH_LAB */', () => moduleIds.includes('langgraph-builder')
+        ? [`const builderTheme = ${JSON.stringify(builderTheme)}`, `const labStyle = ${JSON.stringify(labStyle)}`, lessons, explainStep, labDiagram,
+          `const projectCodeStyle = ${JSON.stringify(projectCodeStyle)}`,
+          `const debugStyle = ${JSON.stringify(debugStyle)}`, createFlowDebugger,
+          `const stateStyle = ${JSON.stringify(stateStyle)}`, stateFieldSchema, validStateFields, createStateEditor,
+          `const accessStyle = ${JSON.stringify(accessStyle)}`, validStateAccess, stateAccessEditor,
+          `const changesStyle = ${JSON.stringify(changesStyle)}`, stateChanges,
+          syntaxTokens, renderSource, feedbackEdges, renderFlowPreview, createFlowSync, openProjectCode, mountFlow,
+          `const applicationStyle = ${JSON.stringify(applicationStyle)}`, createApplicationCamera, createApplicationFollow, createApplicationReplay,
+          `const ragInspectorStyle = ${JSON.stringify(ragInspectorStyle)}`, createRagInspector,
+          `const applicationRagStyle = ${JSON.stringify(applicationRagStyle)}`, createApplicationRag,
+          `const architectureStyle = ${JSON.stringify(architectureStyle)}`, architectureCatalog, architectureObservations, createRuntimeArchitecture, createArchitectureExplorer, mountApplication, mountLab].join('\n')
+        : '')
     writeClientPackage(web, manifest.name + '-module-ui', version, client)
   }
   if (hooks) copyFileSync(join(source, 'hooks.mjs'), join(dir, 'hooks.mjs'))
+  if (id === 'langgraph-builder') {
+    for (const file of ['agent.schema.json', 'support-reply.json', 'flow.schema.json', 'support.flow.json']) copyFileSync(join(src, file), join(dir, file))
+  }
   copyFileSync(join(src, 'LICENSE'), join(dir, 'LICENSE'))
   writeFileSync(join(dir, 'README.md'), [
     '# ' + manifest.name,
     description,
     'Launch DeepSeek Harness from the project root on Linux x86-64. Set AI_INFRA_ROOT to the absolute project path.',
     `Call \`mcp__${id}__load_tools\` to load tools by name. This bundle provides ${skills} [skills](./skills/).`,
+    id === 'langgraph-builder' ? 'Use the [sample agent](./support-reply.json) and [input schema](./agent.schema.json) to preview a project via langgraph_plan.' : '',
     graphView ? 'Open the Graph Map tab next to Chat and Trajectory in the Harness Web conversation. It follows the conversation’s selected local workspace without restarting Harness. Enable the graph if the project has no index yet.' : '',
     moduleIds.length ? 'The Harness Web conversation also includes project-scoped views for ' + moduleIds.map(id => modules[id].title).join(', ') + '.' : '',
     hooks ? 'The [Cordis hooks](./hooks.mjs) run automatically for local sessions in this project.' : '',
@@ -209,7 +249,7 @@ async function main() {
     console.log(`Usage: ./deepseek/build-deepseek.mjs [--plugin NAME ...] [--dist-dir DIR]
        [--install | --uninstall] [--profile NAME]
 
-Build all seven .tgz files or select plugins with repeated --plugin.
+Build all ${plugins.length} .tgz files or select plugins with repeated --plugin.
 Install or remove only ai-infra-mod by default, using dsh plugin (default profile web).
 Plugins: ${plugins.join(', ')}`)
     return

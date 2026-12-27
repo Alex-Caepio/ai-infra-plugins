@@ -9,7 +9,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead">
+  <header class="masthead" id="workspace-header">
     <div class="brand">
       <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
         <rect width="26" height="26" rx="8" fill="currentColor"/>
@@ -25,7 +25,7 @@
       <button id="open-import" title="Open an existing Codex thread from this project">Import thread</button>
     </div>
   </header>
-  <nav role="tablist" aria-label="Workspace views">
+  <nav id="workspace-views" role="tablist" aria-label="Workspace views">
     <button role="tab" data-view="chat" aria-controls="chat">Chat</button>
     <button role="tab" data-view="trajectory" aria-controls="trajectory">Trajectory</button>
     <button role="tab" data-view="graph" aria-controls="graph" aria-selected="true">Graph Map</button>

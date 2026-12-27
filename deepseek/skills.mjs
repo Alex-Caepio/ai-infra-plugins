@@ -8,6 +8,7 @@ const exampleTool = {
   'agent-guardrails': 'guardrails_inspect_policy',
   'context-graph': 'memory_status',
   'graph-map': 'graph_status',
+  'langgraph-builder': 'langgraph_plan',
   'skill-foundry': 'skill_validate',
   skillcache: 'skillcache_status',
   'system-orchestration': 'system_catalog',
@@ -51,7 +52,7 @@ function adaptBody(body) {
     .replaceAll('ai-infra-mod orch --project "<repo-root>" serve', 'ai-infra-mod orch serve --project "<repo-root>"')
     .replace(/skillcache-run (run|continue) /g, 'skillcache-engine $1 ')
     .replaceAll('skillcache-tool <program_id>', 'skillcache-engine tool <program_id>')
-    .replace(/(^[ \t]*|`)(?:\.\/bin\/|bin\/)?(ai-infra-mod|graph-map|orch-engine|context-graph-engine|guardrails|skill-foundry|skillcache-engine)(?= )/gm, '$1../../bin/$2')
+    .replace(/(^[ \t]*|`)(?:\.\/bin\/|bin\/)?(ai-infra-mod|graph-map|orch-engine|context-graph-engine|guardrails|skill-foundry|skillcache-engine|langgraph-builder)(?= )/gm, '$1../../bin/$2')
     .replace(/--root \.(?=\s|`|$)/g, '--root "<repo-root>"')
 }
 

@@ -151,8 +151,17 @@ textarea:focus-visible { outline: 0 }
 #module { overflow: auto; padding: clamp(20px, 3vw, 38px) var(--pad); background: var(--soft) }
 #module > * { max-width: 1420px; margin-inline: auto }
 #module > p { margin-top: 5px }
+#module[data-view=langgraph-builder] { padding: 0 clamp(8px,1.3vw,20px); background: var(--base); container-type: size }
+#module .builder-workspace { max-width: none; --workspace-room: 100cqh }
+.builder-navigation { display: none; width: 34px; min-height: 34px; font-size: 18px; line-height: 1; padding: 0 }
+body:has(#module:not([hidden]) .builder-workspace[data-diagram-only]) > :is(.masthead, nav),
+.builder-workspace[data-diagram-only] + .builder-actions { display: none }
+#module .builder-actions { margin-top: 8px; padding: 8px 10px; color: var(--ink); background: var(--base); border-radius: 8px }
+.builder-actions > summary { color: var(--muted); font-weight: 500 }
+.builder-actions > header { margin: 12px 0 6px }
 .cards { margin-top: 22px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(410px, 100%), 1fr)); gap: 16px; align-items: start }
 .cards form { background: var(--base); padding: 18px; min-width: 0; border: 1px solid var(--line); border-radius: 14px }
+.cards form > p { font-size: 13px; margin-top: 8px; line-height: 1.5 }
 .result { overflow-wrap: anywhere; font-size: 13px }
 .result p, dl, .table, details { margin-top: 14px }
 .result p { white-space: pre-wrap }
@@ -182,4 +191,8 @@ pre { background: var(--soft); padding: 12px; white-space: pre-wrap; border-radi
   #module header button { flex-shrink: 0 }
   .action { padding-inline: 6px; gap: 8px }
   .cards form { padding: 14px }
+}
+@media (max-width: 690px) {
+  .builder-navigation { display: block }
+  body:has(#module:not([hidden]) .builder-navigation[aria-expanded=false]) > :is(.masthead, nav) { display: none }
 }

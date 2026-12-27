@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>RAG на схеме · LangGraph Builder</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172e2a;--sub:#546a65;--line:#dce7e4;--green:#006f57;--pale:#e5f7ef;--purple:#6646be;--lilac:#f2effe;--mono:ui-monospace,Consolas,monospace}
+body{margin:0;background:#f6f9f8;color:var(--ink);font:14px/1.48 system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit;min-width:0}
+button,select{background:white;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-weight:550;padding:8px 12px}
+button:hover:not(:disabled),select:hover{border-color:var(--green);color:var(--green)}
+button:disabled{opacity:.55;cursor:default}
+.primary,.primary:hover:not(:disabled){background:var(--green);border-color:var(--green);color:white}
+.primary:hover:not(:disabled){background:#00513d}
+:focus-visible{outline:3px solid #9364dd;outline-offset:3px}
+[hidden]{display:none!important}
+svg{width:18px;height:18px;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.row,header,form,nav,.node,.toolbar,footer,.tablist{display:flex;align-items:center;gap:10px}
+.push{margin-left:auto}
+.muted,small{color:var(--sub)}
+small{font-size:12px}
+h1,h2,h3,p{margin:0}
+h1{font-size:16px;letter-spacing:-.4px}
+h2{font-size:18px;letter-spacing:-.4px}
+h3{font-size:14px}
+header{background:white;padding:13px 2vw;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand,.icon{width:34px;height:34px;display:grid;place-items:center;flex:none;border-radius:9px}
+.brand{color:white;background:var(--ink)}
+.brand svg{width:22px;height:22px}
+.icon{color:var(--purple);background:var(--lilac)}
+.icon.green{color:var(--green);background:var(--pale)}
+.icon.plain{color:var(--sub);background:#eff3f2}
+.crumb{border-left:1px solid var(--line);padding-left:16px;margin-left:6px}
+.badge{font-size:12px;background:#edf3f1;padding:4px 9px;border-radius:6px;font-weight:550;color:#445e56}
+main{width:min(1580px,96%);margin:18px auto}
+form{margin:0 auto 15px;flex-wrap:wrap}
+form label{font-weight:600}
+input[type=text]{min-width:100px;border:1px solid #cfdcd8;padding:9px 13px;border-radius:8px;flex:1}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) clamp(340px,28vw,405px);border:1px solid #d4e0dc;border-radius:15px;overflow:hidden;background:white;box-shadow:0 6px 26px #17372b05}
+.left{min-width:0;display:grid;grid-template-rows:auto 1fr auto}
+.toolbar,footer{padding:12px 18px;flex-wrap:wrap}
+.toolbar{border-bottom:1px solid var(--line)}
+.toolbar h2{font-size:15px}
+.toolbar button{padding:6px 10px;font-size:13px}
+footer{border-top:1px solid var(--line);gap:7px}
+footer button{padding:6px;display:flex}
+#progress{font-variant-numeric:tabular-nums;font-size:13px}
+#progress strong{margin-right:5px}
+#branch{font-weight:600;font-size:13px;color:var(--green)}
+#canvas{position:relative;min-height:clamp(490px,60vh,770px);background-color:#f8fbfa;background-image:radial-gradient(#d5e0dc 1px,transparent 1px);background-position:10px 10px;background-size:20px 20px;isolation:isolate}
+#routes{position:absolute;inset:0;width:100%;height:100%;z-index:-1}
+.wire{stroke:#adbfba;stroke-width:1.6}
+.wire.active{stroke:#008866;stroke-width:2.6}
+.wire.resource{stroke:var(--purple);stroke-dasharray:4 5;stroke-width:1.75}
+.node,.tag{position:absolute;transform:translate(-50%,-50%);left:50%;box-shadow:0 3px 6px #19372908}
+.node{background:#fff;text-align:left;border:1.5px solid #c9d8d3;border-radius:12px;width:192px;min-height:68px;padding:12px;line-height:1.3}
+.node strong{display:block;font-size:14px}
+.node small{font-weight:450;display:block;margin-top:4px}
+.node.visited{border-color:#239272}
+.node.visited:after{position:absolute;right:-6px;top:-7px;content:"✓";background:var(--green);border:2px solid white;color:white;text-align:center;border-radius:50%;font:bold 12px/18px system-ui;width:18px}
+.node[aria-pressed=true],.tag[aria-pressed=true]{border-color:var(--purple);box-shadow:0 0 0 3px #dcd4fa,0 6px 20px #4021a00c}
+#start,#end{padding:8px 15px;justify-content:center;min-height:36px;width:auto;border-radius:22px;font:600 12px/1.4 var(--mono);letter-spacing:.3px}
+#start{top:8%;color:white;background:var(--ink);border-color:var(--ink)}
+#end{top:92%}
+#base,#search{top:29%}
+#base{left:18%;border:1.5px dashed #947acc;background:#fbfaff;width:178px}
+#gate{top:50%;min-height:42px;width:auto;border-radius:8px;font-size:13px;padding:9px 14px;white-space:nowrap}
+#gate svg{color:var(--purple)}
+#answer{left:30%}
+#empty{left:70%}
+#answer,#empty{top:73%}
+.tag{padding:3px 10px;border-radius:16px;font-size:12px;min-width:42px}
+.tag.taken{color:#00644b;background:#e6f8ef;border-color:#76b99f}
+#add{top:33%;border-radius:8px;padding:9px 16px;font-size:14px}
+#canvas.before #answer{left:50%;top:61%}
+aside{min-width:0;border-left:1px solid var(--line);display:flex;flex-direction:column;overflow-wrap:anywhere}
+.panel-title{padding:18px 20px 14px}
+.panel-title h2{font-size:17px}
+.panel-title small{display:block}
+.tablist{padding:0 18px;gap:18px;border-bottom:1px solid var(--line)}
+.tablist button{border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--sub);padding:9px 0;font-size:13px}
+.tablist button[aria-pressed=true]{color:var(--green);border-bottom-color:var(--green)}
+.content{padding:18px 20px;display:grid;gap:14px;align-content:start;max-height:calc(clamp(490px,60vh,770px) + 2px);overflow:auto}
+.content p,.note{font-size:13px;color:var(--sub)}
+.content .lead{font-size:14px;color:var(--ink)}
+.result{background:#edf9f3;border:1px solid #bfe6d4;border-radius:10px;padding:13px 14px}
+.result h3{margin-bottom:5px;color:#00644b;font-size:12px}
+.result .lead{font-size:15px}
+.cite{background:none;color:var(--green);border:none;padding:0 2px;text-decoration:underline;font-weight:650}
+.hit{border:1px solid var(--line);border-radius:10px;padding:12px 13px;font-size:13px;overflow-wrap:anywhere}
+.hit summary{cursor:pointer;font-weight:600}
+.hit p{margin:9px 0 5px;color:var(--ink);white-space:pre-wrap}
+.hit small{display:block;margin-top:6px}
+.score{color:var(--green);font-size:12px;font-weight:600;white-space:nowrap}
+mark{color:#0a493b;background:#d7f3e7;padding:0 1px;border-radius:3px}
+.note{padding:0 2px}
+.settings{display:grid;gap:12px}
+.settings label{display:grid;gap:5px;font-weight:600;font-size:13px}
+.settings select{width:100%;font-weight:450;font-size:14px}
+.settings input[type=file]{font:12px system-ui;width:100%;max-width:100%}
+.settings button{width:100%}
+.settings .row>label{flex:1}
+#uploadError{color:#9e342b}
+pre,code{font:13px/1.6 var(--mono)}
+pre{margin:0;border-radius:10px;padding:14px;background:#f1f5f4;white-space:pre-wrap;overflow-wrap:anywhere}
+.disclaimer{display:flex;gap:6px;align-items:center;margin:12px 2px;color:var(--sub);font-size:12px}
+.disclaimer svg{width:15px;height:15px}
+dialog{max-width:min(660px,94vw);border:1px solid var(--line);border-radius:16px;padding:20px;color:var(--ink)}
+dialog::backdrop{background:#152c2866}
+dialog p{margin:12px 0}
+dialog pre{background:#142e2a;color:#def5ec;font-size:13px}
+@media(min-width:901px) and (max-width:1110px),(min-width:551px) and (max-width:735px){
+  #base{left:16%;width:136px;padding:9px;gap:6px}#base .icon{display:none}
+  .node{width:170px;padding:10px;gap:7px}
+  #answer{left:27%}#empty{left:73%}
+}
+@media(max-width:900px){
+  .workspace{grid-template-columns:1fr}
+  aside{border:0;border-top:1px solid var(--line)}
+  .content{max-height:none}.crumb{display:none}
+  #canvas{min-height:495px}
+}
+@media(max-width:620px){
+  header{padding:10px 3%;gap:7px}main{width:94%;margin:12px auto}
+  header .badge,form label{display:none}header button{padding:7px 8px;font-size:13px}
+  form{gap:7px}form input[type=text]{flex:1 1 100%;order:-1}
+  form select{flex:1;padding:8px;font-size:13px}form .primary{padding:8px 10px}
+  .toolbar,footer{padding:10px;gap:6px}.toolbar h2{font-size:14px}
+  #branch{flex-basis:100%}.panel-title,.content{padding:14px}.tablist{padding:0 14px;gap:14px}
+}
+@media(max-width:550px){
+  #canvas{min-height:490px}
+  .node,#base{padding:7px 4px;justify-content:center;width:44%;text-align:center;gap:0;min-height:65px}
+  .node strong{font-size:13px}.node small{font-size:11.5px}.node .icon{display:none}
+  #base,#answer{left:25%}#empty,#search{left:75%}
+  #gate{min-height:38px;gap:6px}
+  #start{left:75%}#canvas.before #start{left:50%}
+  #answer,#empty{top:73%}
+  #canvas.before #answer{width:60%}
+  .toolbar .badge{display:none}
+  .settings .row{flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:no-preference){button{transition:box-shadow .12s,border-color .12s}}
+</style>
+</head>
+<body>
+<svg style="position:absolute;width:0;height:0" aria-hidden="true">
+<defs>
+<symbol id="graph" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M12 8v4m-7 4v-4h14v4"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/></symbol>
+<symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></symbol>
+<symbol id="lens" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+<symbol id="reply" viewBox="0 0 24 24"><path d="M4 3h16q2 0 2 2v12q0 2-2 2H8l-5 3V5q0-2 1-2Z"/><path d="M8 9h9m-9 4h6"/></symbol>
+<symbol id="question" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 10a3 3 0 1 1 4 2.8c-1 .4-1 1-1 1.5m0 2.7h.01"/></symbol>
+<symbol id="condition" viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z"/><circle cx="12" cy="12" r="2"/></symbol>
+<symbol id="brackets" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+<symbol id="local" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+</defs>
+</svg>
+<header>
+  <div class="brand"><svg aria-hidden="true"><use href="#graph"/></svg></div>
+  <h1>LangGraph Builder</h1>
+  <span class="crumb muted">Ассистент магазина</span>
+  <span class="badge push">Локальный макет</span>
+  <button id="python" class="row"><svg aria-hidden="true"><use href="#brackets"/></svg> Python</button>
+</header>
+<main>
+  <form id="queryForm">
+    <label for="query">Вопрос</label>
+    <input id="query" type="text" value="Какой срок возврата товара?" required maxlength="500" aria-label="Вопрос для поиска">
+    <select id="example" aria-label="Пример вопроса">
+      <option value="Какой срок возврата товара?">Возврат</option>
+      <option value="Какой срок доставки?">Доставка</option>
+      <option value="Есть ли скидка студентам?">Без совпадений</option>
+      <option value="" disabled>Свой вопрос</option>
+    </select>
+    <button class="primary row" id="run" type="submit"><svg aria-hidden="true"><use href="#lens"/></svg> Проверить</button>
+  </form>
+  <div class="workspace">
+    <section class="left" aria-label="Блок-схема графа">
+      <div class="toolbar">
+        <h2>Блок-схема</h2><span class="badge" id="mode">RAG</span>
+        <button id="reset" class="push">До добавления RAG</button>
+      </div>
+      <div id="canvas">
+        <svg id="routes" aria-hidden="true">
+          <defs>
+            <marker id="muted" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 8 4 0 8Z" stroke="none" fill="#adbfba"/></marker>
+            <marker id="active" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 8 4 0 8Z" stroke="none" fill="#008866"/></marker>
+          </defs>
+          <g id="links"></g>
+        </svg>
+        <button class="node" id="start" aria-label="START, входной вопрос">START</button>
+        <button class="tag primary" id="add" hidden>＋ RAG</button>
+        <button class="node" id="base"><span class="icon"><svg aria-hidden="true"><use href="#db"/></svg></span>
+          <span><strong>База знаний</strong><small id="collection"></small></span></button>
+        <button class="node" id="search"><span class="icon green"><svg aria-hidden="true"><use href="#lens"/></svg></span>
+          <span><strong>Поиск</strong><small id="searchNote"></small></span></button>
+        <button class="node" id="gate"><svg aria-hidden="true"><use href="#condition"/></svg>Есть источники?</button>
+        <button class="tag" id="yes">Да</button>
+        <button class="tag" id="no">Нет</button>
+        <button class="node" id="answer"><span class="icon green"><svg aria-hidden="true"><use href="#reply"/></svg></span>
+          <span><strong>Ответ</strong><small id="answerNote"></small></span></button>
+        <button class="node" id="empty"><span class="icon plain"><svg aria-hidden="true"><use href="#question"/></svg></span>
+          <span><strong>Уточнение</strong><small>Без модели</small></span></button>
+        <button class="node" id="end">END</button>
+      </div>
+      <footer>
+        <button id="prev" aria-label="Предыдущий шаг"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
+        <button id="next" aria-label="Следующий шаг"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+        <span id="progress"></span>
+        <span id="branch" class="push" role="status"></span>
+      </footer>
+    </section>
+    <aside aria-labelledby="inspector">
+      <div class="panel-title row">
+        <span class="icon" id="panelIcon"><svg aria-hidden="true"><use href="#lens"/></svg></span>
+        <div><h2 id="inspector">Поиск</h2><small id="subheading"></small></div>
+      </div>
+      <nav class="tablist" aria-label="Сведения об элементе">
+        <button data-tab="info" aria-pressed="true" id="detailsLabel">Источники</button>
+        <button data-tab="settings" aria-pressed="false">Настройки</button>
+        <button data-tab="state" aria-pressed="false">State</button>
+      </nav>
+      <div id="info" class="content"></div>
+      <div id="settings" class="content" hidden>
+        <div class="settings">
+          <label>Коллекция<select id="dataset"><option value="sample">Условия магазина</option><option value="own" disabled>Мои файлы</option></select></label>
+          <label>Подключить TXT или Markdown<input id="files" type="file" accept=".txt,.md" multiple></label>
+          <small>До 10 файлов UTF-8 по 256 КБ. Пустая строка разделяет фрагменты. Файлы останутся только в памяти этой страницы.</small>
+          <p id="uploadError" role="alert" hidden></p>
+          <div class="row">
+            <label>Лимит (top_k)<select id="limit"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
+            <label>Порог<select id="threshold"><option value="0.25">25%</option><option value="0.5" selected>50%</option><option value="0.75">75%</option><option value="1">100%</option></select></label>
+          </div>
+          <p>Оценка показывает долю значимых слов вопроса, которые встретились во фрагменте. Для русских слов учитывается точное совпадение формы.</p>
+          <button id="apply" class="primary">Проверить поиск</button>
+        </div>
+      </div>
+      <div id="state" class="content" hidden>
+        <p id="snapshot"></p>
+        <pre id="json"></pre>
+      </div>
+    </aside>
+  </div>
+  <div class="disclaimer"><svg aria-hidden="true"><use href="#local"/></svg>Учебный макет. Поиск работает в браузере. Вместо вызова модели показана выдержка из первого источника.</div>
+</main>
+<dialog id="codeDialog" aria-labelledby="codeTitle">
+  <div class="row"><h2 id="codeTitle">Python · StateGraph</h2><button class="push" id="close">Закрыть</button></div>
+  <p class="muted">Фрагмент предлагаемой сборки графа. Функции узлов, State и адаптер поиска определяются отдельно.</p>
+  <pre id="code"></pre>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const sample = [
+  ['Возврат.md', 'Срок возврата товара — 14 дней со дня получения.'],
+  ['Возврат.md', 'Для возврата товара нужен номер заказа.'],
+  ['Доставка.txt', 'Срок доставки — от двух до пяти рабочих дней.'],
+  ['Контакты.md', 'Поддержка работает ежедневно с 9 до 20 часов.']
+];
+const captions = {
+  start: ['Вопрос', 'START · вход графа', 'reply'],
+  base: ['База знаний', 'Ресурс поиска', 'db'],
+  search: ['Поиск', 'retrieve · чтение документов', 'lens'],
+  gate: ['Есть источники?', 'route · условный переход', 'condition'],
+  yes: ['Да → Ответ', 'route · found', 'condition'],
+  no: ['Нет → Уточнение', 'route · empty', 'condition'],
+  answer: ['Ответ', 'answer · формирование ответа', 'reply'],
+  empty: ['Уточнение', 'clarify · запрос деталей', 'question'],
+  end: ['Результат', 'END · выход графа', 'graph'],
+  add: ['Вставить RAG', 'START → Ответ', 'lens']
+};
+let installed = true, selection = 'search', step = 2, tab = 'info';
+let own = [], version = 0, current, reading = false;
+const stop = new Set('как какой какая какие когда что есть для это или где при мне про можно сколько такой если чтобы'.split(' '));
+function words(text) {
+  return new Set((text.toLowerCase().match(/[\p{L}\d]+/gu) || []).filter(w => w.length > 2 && !stop.has(w)));
+}
+function search() {
+  const question = $('query').value.trim(), terms = words(question);
+  const dataset = $('dataset').value, docs = dataset === 'sample' ? sample : own;
+  const limit = Number($('limit').value), threshold = Number($('threshold').value);
+  const ranked = docs.map(([file, text], i) => {
+    const tokens = words(text);
+    const count = [...terms].filter(w => tokens.has(w)).length;
+    return {file, text, id:'c' + (i+1), score: count / (terms.size || 1)};
+  }).sort((a,b) => b.score - a.score);
+  const found = ranked.filter(x => x.score >= threshold);
+  current = {
+    question, terms, docs, dataset, limit, threshold, hits:found.slice(0,limit), count:found.length,
+    excluded:ranked.slice(Math.min(found.length,limit),Math.min(found.length,limit)+3),
+    index:dataset === 'sample' ? 'shop@1' : 'local@' + version
+  };
+}
+function snapshot() {
+  const {question,hits,index} = current;
+  const state = {question};
+  if (installed && step >= 1) {
+    state.index_version = index;
+    state.hits = hits.map(({id, file, score}, i) => ({rank:i+1, doc_id:file, chunk_id:id, score:+score.toFixed(3)}));
+    state.status = hits.length ? 'found' : 'empty';
+    state.context_ids = hits.map(hit => hit.id);
+    state.citations = [];
+    if (step === 2) {
+      state.answer = hits.length ? hits[0].text + ' [1]' : 'Подходящих сведений нет. Уточните вопрос или добавьте документ.';
+      if (hits.length) state.citations = [hits[0].id];
+    }
+  }
+  return state;
+}
+function draw() {
+  const canvas = $('canvas').getBoundingClientRect();
+  const bounds = id => {
+    const b = $(id).getBoundingClientRect();
+    return {x:b.left + b.width/2 - canvas.left, y:b.top + b.height/2 - canvas.top,
+      t:b.top-canvas.top, b:b.bottom-canvas.top, l:b.left-canvas.left, r:b.right-canvas.left};
+  };
+  $('links').replaceChildren();
+  function line(a,b,active=false,resource=false) {
+    const from = bounds(a), to = bounds(b);
+    const path = document.createElementNS('http://www.w3.org/2000/svg','path');
+    path.setAttribute('class', 'wire' + (active ? ' active' : '') + (resource ? ' resource' : ''));
+    if (resource) {
+      path.setAttribute('d','M'+from.r+' '+from.y+'H'+to.l);
+    } else {
+      const mid = (from.b+to.t)/2;
+      if (a==='gate') {
+        const label = $(b==='answer'?'yes':'no');
+        label.style.left = (from.x+to.x)/2+'px';
+        label.style.top = mid+'px';
+      }
+      path.setAttribute('d','M'+from.x+' '+from.b+' C'+from.x+' '+mid+' '+to.x+' '+mid+' '+to.x+' '+(to.t-2));
+      path.setAttribute('marker-end', active ? 'url(#active)' : 'url(#muted)');
+    }
+    $('links').append(path);
+  }
+  if (!installed) {line('start','answer');line('answer','end');return}
+  line('base','search',false,true);
+  line('start','search',step>=1);
+  line('search','gate',step>=1);
+  const found = !!current.hits.length;
+  for (const [node, chosen] of [['answer',found],['empty',!found]]) {
+    line('gate',node,step>=1 && chosen);
+    line(node,'end',step===2 && chosen);
+  }
+}
+function item(tag,text,parent=$('info'),className='') {
+  const el=document.createElement(tag);
+  if(className) el.className=className;
+  el.textContent=text;
+  parent.append(el);
+  return el;
+}
+function result() {
+  const box = item('div','',$('info'),'result');
+  const found = current.hits.length>0;
+  item('h3',found ? 'Выдержка из источника' : 'Уточнение · без вызова модели',box);
+  const p = item('p',found ? current.hits[0].text+' ' : snapshot().answer,box,'lead');
+  if (found) {
+    const cite=item('button','[1]',p,'cite');
+    cite.setAttribute('aria-label','Перейти к первому источнику');
+    cite.onclick=()=>{
+      const first=$('source-1');
+      first.open=true;
+      first.querySelector('summary').focus();
+      first.scrollIntoView({block:'nearest'});
+    };
+  }
+}
+const pct = n=>Math.round(n*100)+'%';
+function sources() {
+  const {terms,hits,threshold,count} = current;
+  if (!hits.length) {
+    item('h3','Поиск не нашёл источников');
+    item('p',terms.size ? 'При пороге '+pct(threshold)+' ни один фрагмент не подошёл. Попробуйте другие слова или измените порог.' : 'Укажите хотя бы одно значимое слово длиной от трёх символов.');
+  }
+  if(hits.length) item('h3','В контексте · '+hits.length+' из '+count+' подходящих');
+  hits.forEach(({text,file,score,id},i)=>{
+    const card=item('details','',$('info'),'hit');
+    card.open=i<2;
+    card.id='source-'+(i+1);
+    const summary=item('summary','['+(i+1)+'] '+file+' ',card);
+    item('span',' · '+pct(score),summary,'score');
+    const fragment=item('p','',card);
+    for(const word of text.split(/([\p{L}\d]+)/gu)) {
+      if(terms.has(word.toLowerCase())) item('mark',word,fragment);
+      else fragment.append(word);
+    }
+    item('small',id+' · '+(step===2 && !i ? 'Указан в ответе' : 'Отобран в контекст'),card);
+  });
+  if (current.excluded.length) {
+    const box=item('details','',$('info'),'hit');
+    item('summary','Что не вошло в контекст',box);
+    for (const {file,id,score} of current.excluded) {
+      const reason=score<threshold?'ниже порога':'превышен лимит';
+      item('p',file+' · '+id+' · '+pct(score)+' · '+reason,box);
+    }
+    if(current.docs.length-hits.length>current.excluded.length) item('small','Показаны первые три фрагмента.',box);
+  }
+  if(hits.length) item('p','Процент показывает совпадение слов вопроса. Порог '+pct(threshold)+'.');
+}
+function info() {
+  const {question,hits,index,docs} = current;
+  const found = hits.length>0;
+  $('info').replaceChildren();
+  if (selection==='start') {
+    item('h3','Вход · question');
+    item('p',question,$('info'),'lead');
+    item('p', installed ? 'Поиск использует текст этого поля. Измените вопрос сверху и нажмите «Проверить».' : 'Сейчас вопрос сразу идёт в узел «Ответ». На стрелке можно добавить поиск по документам.');
+  } else if(!installed) {
+    item('h3','Как подключить документы');
+    item('p','Нажмите «＋ RAG» на стрелке перед ответом. Выберите готовую коллекцию или загрузите свои файлы и нажмите «Вставить в схему».');
+    item('p','Появятся поиск и условие. Если подходящих источников нет, граф попросит уточнить вопрос.');
+  } else if (selection==='base') {
+    item('h3','Коллекция · '+index);
+    const files=new Map();
+    for(const [name] of docs) files.set(name,(files.get(name)||0)+1);
+    for(const [name,n] of files) item('p',name+' · фрагментов '+n,$('info'),'lead');
+    item('p','Пунктир обозначает подключение ресурса. Документы можно заменить в настройках.');
+  } else if (['gate','yes','no'].includes(selection)) {
+    const positive = selection==='yes' || (selection==='gate' && found);
+    item('h3',step===0 ? 'Переход ещё не выбран' : 'Выбран путь «'+(found?'Да':'Нет')+'»');
+    item('pre',selection==='gate'?'return "found" if state["context_ids"] else "empty"':
+      (positive?'found → answer':'empty → clarify'));
+    item('p',selection==='gate' ? 'Условие проверяет, попал ли хотя бы один источник в контекст. Это часть перехода после поиска.' :
+      (positive?'Модель получает вопрос и отобранные фрагменты.':'Если список пуст, граф просит уточнение без вызова модели.'));
+    if(step>0) item('p','Фрагментов в контексте · '+hits.length);
+  } else if(step===0) {
+    item('p','Показан входной State. Перейдите к следующему шагу, чтобы увидеть результаты поиска.');
+  } else if ((selection==='answer' && !found) || (selection==='empty' && found)) {
+    item('h3','Ветка пропущена');
+    item('p', found ? 'Поиск вернул источники. Выберите пример «Без совпадений», чтобы проверить уточнение.' : 'Источников нет. Вызов модели пропущен.');
+  } else {
+    if(step===2) result();
+    else item('p','Поиск завершён. Следующий узел — «'+(found?'Ответ':'Уточнение')+'».');
+    sources();
+  }
+}
+function showTab(next) {
+  tab=next;
+  document.querySelectorAll('[data-tab]').forEach(btn=>{
+    const active=btn.dataset.tab===tab;
+    btn.setAttribute('aria-pressed',String(active));
+    $(btn.dataset.tab).hidden=!active;
+  });
+}
+function render() {
+  const found=!!current.hits.length, name=found?'Ответ':'Уточнение';
+  const [title,subtitle,icon]=captions[selection];
+  $('canvas').classList.toggle('before',!installed);
+  for (const id of ['base','search','gate','yes','no','empty']) $(id).hidden=!installed;
+  $('add').hidden=installed;
+  $('reset').textContent=installed?'До добавления RAG':'Вернуть RAG';
+  $('mode').textContent=installed?'RAG':'Без поиска';
+  $('apply').textContent=installed?'Проверить поиск':'Вставить в схему';
+  $('collection').textContent=current.dataset==='sample'?'Магазин · v1':'Файлы · v'+version;
+  $('searchNote').textContent=step===0?'Лимит '+current.limit:'В контексте · '+current.hits.length;
+  $('answerNote').textContent=installed?'По источникам':'Без контекста';
+  for(const id in captions) $(id).setAttribute('aria-pressed',String(id===selection));
+  for (const [id,done] of Object.entries({search:step>=1,answer:step===2&&found,empty:step===2&&!found,end:step===2})) {
+    $(id).classList.toggle('visited',installed&&done);
+  }
+  $('yes').classList.toggle('taken',step>=1&&found);
+  $('no').classList.toggle('taken',step>=1&&!found);
+  $('prev').disabled=!installed||step===0;
+  $('next').disabled=!installed||step===2;
+  $('progress').textContent=installed?'Шаг '+step+' из 2 · '+['Вход','Поиск',name][step]:'Выберите «＋ RAG» на стрелке';
+  $('branch').textContent=!installed?'':step===0?'Старт':found?'Да → Ответ':'Нет → Уточнение';
+  $('inspector').textContent=title;
+  $('subheading').textContent=subtitle;
+  $('panelIcon').querySelector('use').setAttribute('href','#'+icon);
+  $('detailsLabel').textContent=selection==='search'?'Источники':'Описание';
+  $('json').textContent=JSON.stringify(snapshot(),null,2);
+  $('snapshot').textContent=step===0?'Входные данные':step===1?'После поиска':'После узла «'+name+'»';
+  info();
+  showTab(tab);
+  draw();
+}
+function choose(id) {
+  selection=id;
+  tab=id==='add'?'settings':'info';
+  render();
+  if (matchMedia('(max-width:900px)').matches) $('inspector').scrollIntoView({block:'start'});
+}
+for(const id in captions) $(id).onclick=()=>choose(id);
+document.querySelectorAll('[data-tab]').forEach(btn=>btn.onclick=()=>showTab(btn.dataset.tab));
+function seek(n) {
+  step=n;
+  selection=['start','search',current.hits.length?'answer':'empty'][step];
+  if(tab!=='state') tab='info';
+  render();
+}
+$('prev').onclick=()=>seek(step-1);
+$('next').onclick=()=>seek(step+1);
+$('reset').onclick=()=>{
+  installed=!installed;
+  step=installed?2:0;
+  selection=installed?'search':'answer';
+  tab='info';
+  render();
+};
+function check(insert=false) {
+  if(reading) return;
+  if(!$('query').value.trim()) $('query').value='';
+  if(!$('queryForm').reportValidity()) return;
+  if(!installed && !insert) {choose('add');return}
+  search();
+  installed=true;
+  step=2;
+  selection='search';
+  tab='info';
+  render();
+  if(insert && matchMedia('(max-width:900px)').matches) $('canvas').scrollIntoView({block:'start'});
+}
+$('queryForm').onsubmit=e=>{e.preventDefault();check()};
+$('apply').onclick=()=>check(true);
+$('example').onchange=()=>{
+  $('query').value=$('example').value;
+  check();
+};
+$('query').oninput=()=>$('example').value='';
+$('files').onchange=async()=>{
+  const files=Array.from($('files').files);
+  if(!files.length) return;
+  $('uploadError').hidden=true;
+  reading=true;
+  for(const id of ['run','apply','files','dataset','example']) $(id).disabled=true;
+  $('apply').textContent='Чтение файлов…';
+  try {
+    if(files.length>10||files.some(f=>!/\.(txt|md)$/i.test(f.name)||f.size>262144)) throw Error('Выберите до 10 файлов .txt или .md по 256 КБ.');
+    const chunks=[];
+    const decoder=new TextDecoder('utf-8',{fatal:true});
+    for(const file of files) {
+      const text=decoder.decode(await file.arrayBuffer());
+      for(const block of text.split(/\r?\n\s*\r?\n/)) {
+        const clean=block.trim();
+        if(!clean) continue;
+        for(const piece of clean.match(/[\s\S]{1,900}/gu)) {
+          chunks.push([file.name,piece]);
+          if(chunks.length>4000) throw Error('Слишком много фрагментов. Выберите меньше файлов.');
+        }
+      }
+    }
+    if(!chunks.length) throw Error('В этих файлах нет текста.');
+    own=chunks;
+    version++;
+    $('dataset').options[1].disabled=false;
+    $('dataset').options[1].textContent='Мои файлы · '+files.length+' шт. · v'+version;
+    $('dataset').value='own';
+  } catch(e) {
+    $('uploadError').textContent=e.name==='Error'?e.message:'Файл не удалось прочитать. Проверьте кодировку UTF-8.';
+    $('uploadError').hidden=false;
+    $('files').value='';
+  } finally {
+    reading=false;
+    for(const id of ['run','apply','files','dataset','example']) $(id).disabled=false;
+    $('apply').textContent=installed?'Проверить поиск':'Вставить в схему';
+  }
+};
+$('python').onclick=()=>{
+  const lines=['from langgraph.graph import END, START, StateGraph','','graph = StateGraph(State)'];
+  if (installed) lines.push(
+    'graph.add_node("answer", answer_with_sources)',
+    'search = make_search(index="'+current.index+'",',
+    '                     top_k='+current.limit+', threshold='+current.threshold+')',
+    'graph.add_node("retrieve", search)',
+    'graph.add_node("clarify", clarify)',
+    'graph.add_edge(START, "retrieve")',
+    '',
+    'def route(state: State):',
+    '    return "found" if state["context_ids"] else "empty"',
+    '',
+    'graph.add_conditional_edges("retrieve", route, {',
+    '    "found": "answer", "empty": "clarify",',
+    '})',
+    'graph.add_edge("clarify", END)'
+  );
+  else lines.push('graph.add_node("answer", answer)', 'graph.add_edge(START, "answer")');
+  lines.push('graph.add_edge("answer", END)','app = graph.compile()');
+  $('code').textContent=lines.join('\n');
+  $('codeDialog').showModal();
+};
+$('close').onclick=()=>$('codeDialog').close();
+search();
+render();
+new ResizeObserver(draw).observe($('canvas'));
+</script>
+</body>
+</html>

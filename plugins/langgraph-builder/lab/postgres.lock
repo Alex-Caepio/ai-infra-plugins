@@ -1,0 +1,4 @@
+langgraph-checkpoint-postgres==3.3.0
+psycopg==3.3.11
+psycopg-binary==3.3.11
+psycopg-pool==3.3.4

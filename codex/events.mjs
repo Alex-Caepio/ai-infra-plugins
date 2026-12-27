@@ -23,7 +23,7 @@ const tools = new Map([['Bash', 'bash'], ['exec_command', 'bash'], ['shell_comma
 const nameOf = name => typeof name === 'string' && /^[a-z\d_][a-z\d_.:/-]{0,255}$/i.test(name) ? name : undefined
 const natural = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined
 const writers = new Set(['apply_patch','edit','write'])
-const modules = ['ai-infra-mod','agent-guardrails','skillcache','skill-foundry','context-graph']
+const modules = ['ai-infra-mod','agent-guardrails','skillcache','skill-foundry','context-graph','langgraph-builder']
 const runners = {
   node:'node --test', npm:'npm test', pytest:'pytest', unittest:'python -m unittest', cargo:'cargo test',
   go:'go test', dotnet:'dotnet test', phpunit:'phpunit', jest:'jest', vitest:'vitest run', maven:'mvn test', gradle:'gradle test',
