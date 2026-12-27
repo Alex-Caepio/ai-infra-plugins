@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const jumpListeners = new Set()
     const splitListeners = new Map()
     const moduleListeners = new Map()
-    const moduleIds = new Set(['agent-guardrails', 'skill-foundry', 'skillcache', 'context-graph', 'system-orchestration'])
+    const moduleIds = new Set(['agent-guardrails', 'skill-foundry', 'skillcache', 'context-graph', 'system-orchestration', 'langgraph-builder'])
     const validSession = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)
     const validCall = id => typeof id === 'string' && id.length > 0 && id.length <= 512
 

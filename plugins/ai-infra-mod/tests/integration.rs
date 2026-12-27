@@ -21,12 +21,20 @@ fn init_git_repo(dir: &Path) {
         &["config", "user.name", "Tester"][..],
         &["config", "user.email", "tester@example.com"][..],
     ] {
-        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{:?}", out);
     }
     std::fs::write(dir.join("README.md"), "# Demo Repo\n").unwrap();
     for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
-        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{:?}", out);
     }
 }
@@ -40,7 +48,7 @@ fn rpc(stdin: &mut impl Write, reader: &mut impl BufRead, req: Value) -> Value {
 }
 
 #[test]
-fn mcp_aggregates_all_80_tools_with_annotations_and_routes_all_6_backends() {
+fn mcp_aggregates_all_tools_with_annotations_and_routes_all_backends() {
     let tmp = tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let xdg_state = tmp.path().join("xdg-state");
@@ -94,12 +102,12 @@ fn mcp_aggregates_all_80_tools_with_annotations_and_routes_all_6_backends() {
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
     );
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 80, "expected 79 backend tools + mod_status");
+    assert_eq!(tools.len(), 86, "expected 85 backend tools + mod_status");
     let names: BTreeSet<String> = tools
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names.len(), 80, "expected 80 unique MCP tool names");
+    assert_eq!(names.len(), tools.len(), "MCP names must be unique");
     for expected in [
         "mod_status",
         "graph_file_impact",
@@ -121,8 +129,17 @@ fn mcp_aggregates_all_80_tools_with_annotations_and_routes_all_6_backends() {
         "skillcache_capsules_list",
         "skillcache_gate1",
         "skillcache_compile",
+        "langgraph_plan",
+        "langgraph_create",
+        "langgraph_check",
+        "langgraph_project_inspect",
+        "langgraph_project_plan",
+        "langgraph_project_create",
     ] {
-        assert!(names.contains(expected), "missing expected tool `{expected}`");
+        assert!(
+            names.contains(expected),
+            "missing expected tool `{expected}`"
+        );
     }
     for t in tools {
         let ann = &t["annotations"];
@@ -131,6 +148,15 @@ fn mcp_aggregates_all_80_tools_with_annotations_and_routes_all_6_backends() {
             "missing annotations on {}",
             t["name"]
         );
+        if let Some(name) = t["name"].as_str().filter(|n| n.starts_with("langgraph_")) {
+            assert_eq!(
+                ann["readOnlyHint"],
+                !matches!(name, "langgraph_create" | "langgraph_project_create")
+            );
+            assert_eq!(ann["destructiveHint"], false);
+            assert_eq!(ann["openWorldHint"], false);
+            assert_eq!(ann["idempotentHint"], true);
+        }
     }
 
     // 1. Meta tool `mod_status`
@@ -145,14 +171,13 @@ fn mcp_aggregates_all_80_tools_with_annotations_and_routes_all_6_backends() {
         }),
     );
     assert_eq!(st["result"]["isError"], false, "{st}");
-    assert_eq!(st["result"]["structuredContent"]["total_tools"], 80);
-    assert_eq!(
-        st["result"]["structuredContent"]["subsystems"]
-            .as_array()
-            .unwrap()
-            .len(),
-        6
-    );
+    let status = &st["result"]["structuredContent"];
+    assert_eq!(status["total_tools"], tools.len());
+    let engines = status["subsystems"].as_array().unwrap();
+    assert_eq!(engines.len(), 7);
+    assert!(engines.iter().any(|e| {
+        e["id"] == "langgraph-builder" && e["namespace"] == "langgraph" && e["tool_count"] == 6
+    }));
 
     // 2. graph-map (`graph_status`)
     let gr = rpc(
@@ -294,6 +319,142 @@ fn mcp_aggregates_all_80_tools_with_annotations_and_routes_all_6_backends() {
     );
     assert_eq!(sc_list["result"]["isError"], false, "{sc_list}");
 
+    // 8. LangGraph Builder routes the same spec via both entry points.
+    let spec = json!({
+        "spec_version": 1, "name": "reply", "template": "review-team",
+        "model": "fake", "goal": "Review replies before publication.",
+        "max_rounds": 3, "max_attempts": 2, "timeout_seconds": 30
+    });
+    let spec_file = repo.join("spec.json");
+    std::fs::write(&spec_file, spec.to_string()).unwrap();
+    let cli = Command::new(mod_bin())
+        .env("AI_INFRA_BIN_DIR", staged_bin_dir())
+        .args(["langgraph", "plan", "--project"])
+        .arg(&repo)
+        .arg("--spec")
+        .arg(&spec_file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    let cli_plan: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let plan = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": {"name": "langgraph_plan", "arguments": {"project": repo, "spec": spec}}
+        }),
+    );
+    assert_eq!(plan["result"]["isError"], false, "{plan}");
+    assert_eq!(plan["result"]["structuredContent"], cli_plan);
+    assert!(!repo.join("agents").exists());
+    for (id, outcome) in [(15, "created"), (16, "already_created")] {
+        let created = rpc(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "langgraph_create", "arguments": {
+                    "project": repo, "spec": spec, "plan_id": cli_plan["plan_id"]
+                }}
+            }),
+        );
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        assert_eq!(created["result"]["structuredContent"]["outcome"], outcome);
+    }
+    assert!(repo.join("agents/reply/agent/graph.py").is_file());
+    for path in [
+        "agent/api.py",
+        "agent/queue.py",
+        "agent/worker.py",
+        "SERVER.md",
+    ] {
+        assert!(repo.join("agents/reply").join(path).is_file());
+    }
+    let check = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+            "params": {"name": "langgraph_check", "arguments": {"project": repo, "name": "reply"}}
+        }),
+    );
+    assert_eq!(check["result"]["isError"], false, "{check}");
+    assert_eq!(check["result"]["structuredContent"]["issues"], json!([]));
+    assert_eq!(
+        check["result"]["structuredContent"]["changed_files"],
+        json!([])
+    );
+
+    let flow: Value =
+        serde_json::from_str(include_str!("../../langgraph-builder/support.flow.json")).unwrap();
+    let preview = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 18, "method": "tools/call",
+            "params": {"name": "langgraph_plan", "arguments": {"project": repo, "spec": flow}}
+        }),
+    );
+    assert_eq!(preview["result"]["isError"], false, "{preview}");
+    let plan_id = &preview["result"]["structuredContent"]["plan_id"];
+    let created = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+            "params": {"name":"langgraph_create","arguments":{"project":repo,"spec":flow,"plan_id":plan_id}}
+        }),
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let saved = std::fs::read(repo.join("agents/support-bot/source.flow.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), flow);
+
+    let application = json!({"name":"mcp-application","kind":"chain","provider":"fake","goal":"Answer the question"});
+    let planned = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0","id":20,"method":"tools/call",
+            "params":{"name":"langgraph_project_plan","arguments":{"project":repo,"spec":application}}
+        }),
+    );
+    assert_eq!(planned["result"]["isError"], false, "{planned}");
+    let app_plan = &planned["result"]["structuredContent"];
+    assert_eq!(
+        app_plan["analysis"]["graphs"][0]["kind"],
+        "RunnableSequence"
+    );
+    assert!(!repo.join("mcp-application").exists());
+    let created = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0","id":21,"method":"tools/call",
+            "params":{"name":"langgraph_project_create","arguments":{"project":repo,"spec":application,"plan_id":app_plan["plan_id"]}}
+        }),
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    assert!(
+        repo.join("mcp-application/src/app_mcp_application/chains.py")
+            .is_file()
+    );
+    let scanned = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0","id":22,"method":"tools/call",
+            "params":{"name":"langgraph_project_inspect","arguments":{
+                "project":repo.join("mcp-application"),"backend":"ast"
+            }}
+        }),
+    );
+    assert_eq!(scanned["result"]["isError"], false, "{scanned}");
+    let chain = &scanned["result"]["structuredContent"]["graphs"][0];
+    assert_eq!(chain["architecture"]["primary"], "sequential");
+    assert!(chain["architecture"]["patterns"][0]["evidence"][0]["line"].is_number());
+
     drop(stdin);
     assert!(mcp.wait().unwrap().success());
 }
@@ -327,6 +488,7 @@ fn mcp_restrict_root_injects_root_and_blocks_path_escapes_from_plugin_cwd() {
         .arg("mcp")
         .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
         .env("AI_INFRA_BIN_DIR", staged_bin_dir())
+        .env("XDG_STATE_HOME", tmp.path().join("xdg"))
         .env("AI_INFRA_ROOT", &repo)
         .env("AI_INFRA_RESTRICT_ROOT", "1")
         .stdin(Stdio::piped())
@@ -434,10 +596,22 @@ fn mcp_restrict_root_injects_root_and_blocks_path_escapes_from_plugin_cwd() {
     // Repo-relative `path` / `previous_path` / `files` / `sources` on workspace-scoped tools MUST stay relative (not rewritten to /abs/...) under AI_INFRA_RESTRICT_ROOT=1!
     for (rid, tool, args) in [
         (21, "graph_file_impact", json!({ "path": "README.md" })),
-        (22, "graph_memory_links", json!({ "path": "README.md", "previous_path": "OLD.md", "files": [{ "path": "README.md" }] })),
+        (
+            22,
+            "graph_memory_links",
+            json!({ "path": "README.md", "previous_path": "OLD.md", "files": [{ "path": "README.md" }] }),
+        ),
         (23, "omnigraph_file_context", json!({ "path": "README.md" })),
-        (24, "context_memory_links_for_file", json!({ "path": "README.md", "previous_path": "OLD.md" })),
-        (25, "memory_source_fingerprints", json!({ "sources": ["README.md"] })),
+        (
+            24,
+            "context_memory_links_for_file",
+            json!({ "path": "README.md", "previous_path": "OLD.md" }),
+        ),
+        (
+            25,
+            "memory_source_fingerprints",
+            json!({ "sources": ["README.md"] }),
+        ),
     ] {
         let resp = rpc(
             &mut stdin,
@@ -449,28 +623,84 @@ fn mcp_restrict_root_injects_root_and_blocks_path_escapes_from_plugin_cwd() {
                 "params": { "name": tool, "arguments": args }
             }),
         );
-        assert_eq!(resp["result"]["isError"], false, "{tool} failed under AI_INFRA_RESTRICT_ROOT=1: {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "{tool} failed under AI_INFRA_RESTRICT_ROOT=1: {resp}"
+        );
     }
 
     // Path escapes (traversal `..`, absolute sibling, or external project/import/ceiling/sources/merge_from/skillcache/context_import_bundle) MUST fail!
     for (id, tool, args) in [
-        (5, "skill_validate", json!({ "path": "../outside-secret/evil-skill" })),
+        (
+            5,
+            "skill_validate",
+            json!({ "path": "../outside-secret/evil-skill" }),
+        ),
         (6, "skill_validate", json!({ "path": out_skill })),
         (7, "graph_status", json!({ "project": outside })),
-        (8, "orch_working_memory_read", json!({ "project": outside, "scope_id": "x" })),
-        (9, "context_export_bundle", json!({ "destination": "../escaped.cgb.zip" })),
+        (
+            8,
+            "orch_working_memory_read",
+            json!({ "project": outside, "scope_id": "x" }),
+        ),
+        (
+            9,
+            "context_export_bundle",
+            json!({ "destination": "../escaped.cgb.zip" }),
+        ),
         (10, "graph_build", json!({ "import": outside_json })),
-        (11, "graph_build", json!({ "import": "../outside-secret/outside.json" })),
-        (12, "skill_budget_check", json!({ "path": "my-skill", "ceiling": outside_json })),
-        (13, "memory_source_fingerprints", json!({ "sources": ["../outside-secret/outside.json"] })),
-        (14, "context_handoff_save", json!({ "goal": "g", "summary": "s", "next_steps": ["n"], "files": [outside_json], "merge_from": ["../outside-secret/h.md"] })),
+        (
+            11,
+            "graph_build",
+            json!({ "import": "../outside-secret/outside.json" }),
+        ),
+        (
+            12,
+            "skill_budget_check",
+            json!({ "path": "my-skill", "ceiling": outside_json }),
+        ),
+        (
+            13,
+            "memory_source_fingerprints",
+            json!({ "sources": ["../outside-secret/outside.json"] }),
+        ),
+        (
+            14,
+            "context_handoff_save",
+            json!({ "goal": "g", "summary": "s", "next_steps": ["n"], "files": [outside_json], "merge_from": ["../outside-secret/h.md"] }),
+        ),
         (15, "skill_cost_audit", json!({ "claude_dir": outside })),
-        (17, "context_import_bundle", json!({ "source": "../outside-secret/escaped.cgb.zip" })),
-        (18, "skillcache_gate1", json!({ "package_dir": "../outside-secret/evil-skill" })),
-        (19, "skillcache_compile", json!({ "candidate_path": "../outside-secret/outside.json" })),
-        (26, "graph_file_impact", json!({ "path": "../outside-secret/x.php" })),
-        (27, "graph_memory_links", json!({ "files": [{ "path": "../outside-secret/x.php" }] })),
-        (28, "system_graph_status", json!({ "config_path": "../outside-secret/system.json" })),
+        (
+            17,
+            "context_import_bundle",
+            json!({ "source": "../outside-secret/escaped.cgb.zip" }),
+        ),
+        (
+            18,
+            "skillcache_gate1",
+            json!({ "package_dir": "../outside-secret/evil-skill" }),
+        ),
+        (
+            19,
+            "skillcache_compile",
+            json!({ "candidate_path": "../outside-secret/outside.json" }),
+        ),
+        (
+            26,
+            "graph_file_impact",
+            json!({ "path": "../outside-secret/x.php" }),
+        ),
+        (
+            27,
+            "graph_memory_links",
+            json!({ "files": [{ "path": "../outside-secret/x.php" }] }),
+        ),
+        (
+            28,
+            "system_graph_status",
+            json!({ "config_path": "../outside-secret/system.json" }),
+        ),
+        (29, "langgraph_create", json!({ "project": outside })),
     ] {
         let resp = rpc(
             &mut stdin,
@@ -513,6 +743,7 @@ fn mcp_negotiates_roots_list_and_guards_plugin_cwd_without_roots() {
             .arg("mcp")
             .current_dir(&plugin)
             .env("AI_INFRA_BIN_DIR", staged_bin_dir())
+            .env("XDG_STATE_HOME", tmp.path().join("xdg"))
             .env_remove("AI_INFRA_ROOT")
             .env_remove("ROOT_DIR")
             .env_remove("AI_INFRA_RESTRICT_ROOT")
@@ -545,6 +776,8 @@ fn mcp_negotiates_roots_list_and_guards_plugin_cwd_without_roots() {
             (7, "skillcache_status", json!({ "project": "./." })),
             (8, "skillcache_gate1", json!({})),
             (9, "skillcache_gate1", json!({ "package_dir": "." })),
+            (10, "langgraph_plan", json!({})),
+            (11, "langgraph_create", json!({ "project": "." })),
         ] {
             let resp = rpc(
                 &mut stdin,
@@ -567,6 +800,7 @@ fn mcp_negotiates_roots_list_and_guards_plugin_cwd_without_roots() {
             .arg("mcp")
             .current_dir(&plugin)
             .env("AI_INFRA_BIN_DIR", staged_bin_dir())
+            .env("XDG_STATE_HOME", tmp.path().join("xdg"))
             .env_remove("AI_INFRA_ROOT")
             .env_remove("ROOT_DIR")
             .stdin(Stdio::piped())
@@ -626,6 +860,25 @@ fn mcp_negotiates_roots_list_and_guards_plugin_cwd_without_roots() {
             status["result"]["structuredContent"]["workspace"]["path"],
             target.to_string_lossy().as_ref()
         );
+        let plan = rpc(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "langgraph_plan", "arguments": {"spec": {
+                    "spec_version": 1, "name": "lookup", "template": "tool-loop",
+                    "goal": "Look up a fact.", "model": "fake",
+                    "max_rounds": 2, "max_attempts": 1, "timeout_seconds": 30
+                }}}
+            }),
+        );
+        assert_eq!(plan["result"]["isError"], false, "{plan}");
+        assert_eq!(
+            plan["result"]["structuredContent"]["target"],
+            json!(target.join("agents/lookup"))
+        );
+        assert!(!target.join("agents").exists());
+        assert!(!plugin.join("agents").exists());
         drop(stdin);
         assert!(mcp.wait().unwrap().success());
     }
@@ -747,7 +1000,7 @@ fn hooks_and_cli_status_and_passthrough_work_end_to_end() {
         .unwrap();
     assert!(st.status.success());
     let st_json: Value = serde_json::from_slice(&st.stdout).unwrap();
-    assert_eq!(st_json["backends"].as_array().unwrap().len(), 6);
+    assert_eq!(st_json["backends"].as_array().unwrap().len(), 7);
     assert!(
         st_json["backends"]
             .as_array()
@@ -756,14 +1009,22 @@ fn hooks_and_cli_status_and_passthrough_work_end_to_end() {
             .all(|b| b["available"] == true)
     );
 
-    // Passthrough namespaces (`guard`, `graph`, `orch`, `context`, `skill`, `skillcache`)
+    // Passthrough namespaces
     let g_blk = Command::new(mod_bin())
         .args(["guard", "check-command", "rm -rf /"])
         .env("AI_INFRA_BIN_DIR", staged_bin_dir())
         .output()
         .unwrap();
     assert_eq!(g_blk.status.code(), Some(2));
-    for ns in ["graph", "orch", "context", "skill", "guard", "skillcache"] {
+    for ns in [
+        "graph",
+        "orch",
+        "context",
+        "skill",
+        "guard",
+        "skillcache",
+        "langgraph",
+    ] {
         let h = Command::new(mod_bin())
             .args([ns, "--help"])
             .env("AI_INFRA_BIN_DIR", staged_bin_dir())
@@ -781,7 +1042,10 @@ fn hooks_and_cli_status_and_passthrough_work_end_to_end() {
         .env("AI_INFRA_BIN_DIR", staged_bin_dir())
         .output()
         .unwrap();
-    assert!(sc_cli.status.success(), "skillcache status passthrough failed");
+    assert!(
+        sc_cli.status.success(),
+        "skillcache status passthrough failed"
+    );
 }
 
 #[test]
@@ -957,7 +1221,10 @@ fn antigravity_hooks_and_gemini_plugin_cwd_guard() {
         }),
     );
     assert_eq!(pe.status.code(), Some(0));
-    assert_eq!(serde_json::from_slice::<Value>(&pe.stdout).unwrap(), json!({}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pe.stdout).unwrap(),
+        json!({})
+    );
 
     // pre-subagent allow -> concurrent deny -> post-subagent `{}` releases both -> allow!
     let sub_pre = json!({
@@ -994,7 +1261,10 @@ fn antigravity_hooks_and_gemini_plugin_cwd_guard() {
     });
     let sp = run_hook(&["hook", "antigravity", "post-subagent"], &sub_post);
     assert_eq!(sp.status.code(), Some(0));
-    assert_eq!(serde_json::from_slice::<Value>(&sp.stdout).unwrap(), json!({}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sp.stdout).unwrap(),
+        json!({})
+    );
 
     let sg3 = run_hook(&["hook", "antigravity", "pre-subagent"], &sub_pre);
     assert_eq!(sg3.status.code(), Some(0));
@@ -1010,5 +1280,8 @@ fn antigravity_hooks_and_gemini_plugin_cwd_guard() {
         &json!({ "hookEventName": "Stop", "workspacePaths": [&repo], "conversationId": "c1" }),
     );
     assert_eq!(stp.status.code(), Some(0));
-    assert_eq!(serde_json::from_slice::<Value>(&stp.stdout).unwrap(), json!({}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stp.stdout).unwrap(),
+        json!({})
+    );
 }

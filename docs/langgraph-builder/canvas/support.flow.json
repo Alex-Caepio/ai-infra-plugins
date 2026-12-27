@@ -1,0 +1,37 @@
+{
+  "flow_version": 1,
+  "name": "support-bot",
+  "nodes": [
+    { "id": "start", "kind": "start", "label": "Начало", "config": {} },
+    {
+      "id": "agent",
+      "kind": "agent",
+      "label": "Ассистент",
+      "config": {
+        "instructions": "Отвечай на вопросы о магазине по-русски. Проверяй часы работы и условия возврата по справочнику. Если данных не хватает, задай уточняющий вопрос.",
+        "max_rounds": 3
+      }
+    },
+    { "id": "end", "kind": "end", "label": "Ответ", "config": {} },
+    {
+      "id": "model",
+      "kind": "model",
+      "label": "Модель",
+      "config": { "provider": "deepseek", "model": "deepseek-flash" }
+    },
+    { "id": "tool", "kind": "tool", "label": "Справочник", "config": { "name": "lookup" } }
+  ],
+  "edges": [
+    { "from": "start", "out": "next", "to": "agent", "in": "flow" },
+    { "from": "agent", "out": "next", "to": "end", "in": "flow" },
+    { "from": "model", "out": "model", "to": "agent", "in": "model" },
+    { "from": "tool", "out": "tool", "to": "agent", "in": "tool" }
+  ],
+  "layout": {
+    "start": { "x": 36, "y": 172 },
+    "agent": { "x": 292, "y": 148 },
+    "end": { "x": 610, "y": 172 },
+    "model": { "x": 139, "y": 397 },
+    "tool": { "x": 448, "y": 397 }
+  }
+}

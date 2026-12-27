@@ -58,6 +58,13 @@ test('tool dispatch, policy, task outcome and coverage are independent', () => {
   assert.ok(reused.steps.every(s => !s.callId))
 })
 
+test('agent reports attribute standalone and suite LangGraph calls to the builder', () => {
+  for (const server of ['ai-infra-mod', 'langgraph-builder']) {
+    const report = grade([{ ...shell, name: `mcp__${server}__langgraph_plan` }], [])
+    assert.equal(report.steps[0].module, 'langgraph-builder')
+  }
+})
+
 test('does not classify compound commands or background dispatch as a test outcome', async t => {
   for (const cmd of ['npm test || true', 'node --test\necho ok', 'cargo test --no-run', 'pytest --collect-only',
     'npm test --if-present', 'echo pytest', 'cat sample | pytest', 'npm test; exit 0', 'node --test $(echo)']) {

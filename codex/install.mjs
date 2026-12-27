@@ -28,7 +28,7 @@ function addWorkbench(target, node, cli) {
   copy(join(source,'skills/graph-map'), join(target,'skills/graph-map'))
   const assets = join(target,'deepseek/graph-ui')
   stageGraphAssets(assets,{codex:true})
-  for (const file of ['host.mjs', 'catalog.mjs']) {
+  for (const file of ['host.mjs', 'catalog.mjs', 'provider.mjs', 'mentor.mjs', 'flow-live.mjs', 'lab.mjs', 'application.mjs', 'application-camera.mjs', 'application-follow.mjs', 'application-replay.mjs', 'application-rag.mjs', 'application-rag-inspector.mjs', 'architecture-catalog.mjs', 'architecture-explorer.mjs', 'architecture-runtime.mjs', 'application-jobs.mjs', 'flow.mjs', 'flow-debug.mjs', 'flow-state.mjs', 'flow-access.mjs', 'flow-changes.mjs', 'flow-sync.mjs', 'flow-preview.mjs', 'project-code.mjs', 'syntax.mjs', 'diagram.mjs', 'lessons.mjs', 'lab-style.mjs', 'builder-theme.mjs']) {
     const dir = join(target,'deepseek/module-ui')
     mkdirSync(dir, {recursive:true})
     copyFileSync(join(repo,'deepseek/module-ui', file), join(dir,file))
@@ -75,6 +75,17 @@ export function buildMarketplace(output, {node='node',cli}={}) {
       mkdirSync(dest,{recursive:true})
       for (const part of ['.codex-plugin','.codex-mcp.json','assets','LICENSE','bin','README.md']) {
         copy(join(src,part),join(dest,part))
+      }
+      if(name===suite||name==='langgraph-builder'){
+        // The large, optional model and the PG18 extension live in user data.
+        const lab=join(dest,'lab')
+        mkdirSync(lab)
+        for(const file of ['install_embeddings.py','knowledge_embeddings.py','install_pgvector.py','knowledge.lock']){
+          copyFileSync(join(repo,'plugins/langgraph-builder/lab',file),join(lab,file))
+        }
+      }
+      if(name==='langgraph-builder') {
+        for(const file of ['agent.schema.json','support-reply.json','flow.schema.json','support.flow.json']) copyFileSync(join(src,file),join(dest,file))
       }
       const hooks='hooks/codex-hooks.json'
       if(existsSync(join(src,hooks))) copy(join(src,hooks),join(dest,hooks))

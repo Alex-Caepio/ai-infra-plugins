@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "spec_version",
+    "name",
+    "template",
+    "goal",
+    "model",
+    "max_rounds",
+    "max_attempts",
+    "timeout_seconds"
+  ],
+  "properties": {
+    "spec_version": { "const": 1 },
+    "name": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "template": { "enum": ["tool-loop", "review-team"] },
+    "goal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "\\S"
+    },
+    "model": { "enum": ["fake", "chat", "openai", "deepseek"] },
+    "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 },
+    "max_attempts": { "type": "integer", "minimum": 1, "maximum": 5 },
+    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 300 }
+  }
+}

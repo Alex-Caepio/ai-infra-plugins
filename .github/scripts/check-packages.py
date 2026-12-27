@@ -35,6 +35,9 @@ def check_archive(archive, binaries):
         entry = archive.getinfo(f"bin/{binary}")
         require(entry.file_size and (entry.external_attr >> 16) & 0o111,
                 f"Empty or non-executable {entry.filename} in {archive.filename}")
+        if binary in {"langgraph-builder", "ai-infra-mod"}:
+            require(archive.read(entry) == Path("plugins", binary, "bin", binary).read_bytes(),
+                    f"Stale {entry.filename} in {archive.filename}")
 
 
 def main(dist):
@@ -49,6 +52,18 @@ def main(dist):
     deepseek = read_json("deepseek/marketplace.json")["plugins"]
     require(deepseek.keys() == names, f"DeepSeek has mismatched plugins {deepseek.keys() ^ names}")
     engines = {plugin["binary"] for plugin in deepseek.values()}
+
+    builder = Path("plugins/langgraph-builder")
+    for file in ("agent.schema.json", "support-reply.json", "flow.schema.json", "support.flow.json"):
+        expected = read_json(builder / file)
+        for base in ("docs", "antigravity"):
+            subdir = "canvas" if base == "docs" and "flow" in file else ""
+            copy = Path(base, "langgraph-builder", subdir, file)
+            require(read_json(copy) == expected, f"Stale LangGraph specification in {copy}")
+    skill = Path("skills/build-langgraph-agent/SKILL.md")
+    for folder in ("plugins/ai-infra-mod", "antigravity/ai-infra-mod", "antigravity/langgraph-builder"):
+        require((Path(folder) / skill).read_bytes() == (builder / skill).read_bytes(),
+                f"Stale LangGraph instructions in {folder}")
 
     for name in sorted(names):
         root = Path("plugins") / name

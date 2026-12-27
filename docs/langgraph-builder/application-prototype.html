@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Приложение Python · LangGraph Builder</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172e2a;--sub:#576e68;--line:#dce7e4;--accent:#00765c;--pale:#e6f7f0;--purple:#6646be;--lilac:#f2effe;--paper:#f6f9f8;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+body{margin:0;color:var(--ink);background:var(--paper);font:14px/1.5 system-ui,sans-serif}
+button,select{font:inherit;color:inherit;cursor:pointer;background:white;border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-weight:550}
+button:hover,select:hover{border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid #8765e0;outline-offset:2px}
+button.primary{color:white;background:var(--accent);border-color:var(--accent)}
+button.primary:hover{background:#005e48}
+button.plain{border-color:transparent;background:none}
+code,pre,select,.file,.symbol{font-family:var(--mono)}
+code{font-size:.94em}
+header,.row,.toolbar,.panel-head,.crumb,.bar,footer{display:flex;align-items:center;gap:10px}
+header{height:61px;background:white;border-bottom:1px solid var(--line);padding:0 2.3vw}
+header strong{font-size:16px;letter-spacing:-.4px}
+.brand{background:var(--ink);display:grid;place-items:center;width:32px;height:32px;border-radius:9px;color:white}
+.separator{color:#98aba6;margin:0 3px}
+.sub,small{color:var(--sub)}
+.push{margin-left:auto}
+.badge{font-size:12px;line-height:1.55;border-radius:6px;padding:3px 8px;display:inline-flex;align-items:center;gap:6px;color:var(--purple);background:var(--lilac);font-weight:600}
+.green{color:var(--accent);background:var(--pale)}
+.amber{color:#8e530e;background:#fff2d6}
+main{width:min(96%,1660px);margin:18px auto}
+.toolbar{margin-bottom:15px;flex-wrap:wrap}
+.toolbar label{display:flex;align-items:center;gap:10px;color:var(--sub);font-size:13px;font-weight:500}
+select{font-size:13px;color:var(--ink);padding:10px 24px 10px 11px}
+
+.toolbar .question select{font-family:inherit}
+.view-switch{padding:9px 14px;gap:4px;flex-wrap:wrap}
+.view-switch button{font-size:13px;border:0;padding:7px 11px;color:var(--sub)}
+.view-switch button[aria-pressed=true]{background:var(--ink);color:#fff}
+.link{fill:none;stroke-width:1.6}
+.link.dim{opacity:.3}
+.link.selected{stroke-width:2.5}
+.link.imports{stroke:var(--purple)}
+.link.calls{stroke:var(--accent)}
+.link.uses{stroke:#ad620c;stroke-dasharray:6 4}
+.legend{font:12px system-ui;fill:var(--sub)}
+.usage{margin:12px 0}
+.usage code{font-size:12px}
+.usage small{display:block;width:fit-content}
+#info{font-size:12px}
+#canvas .node .pin{fill:var(--purple)}
+#canvas .node.active .pin{fill:var(--accent)}
+@media(max-width:600px){.view-switch{padding:7px}.view-switch button{font-size:12px;padding:7px}.view-switch .badge{font-size:10px}.toolbar select{padding:8px 6px}.question .sub{display:none}}
+.workspace{display:grid;grid-template-columns:clamp(195px,16vw,255px) minmax(0,1fr) clamp(254px,21vw,322px);background:white;min-height:640px;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.files{border-right:1px solid var(--line)}
+.panel-head{border-bottom:1px solid var(--line);min-height:48px;padding:10px 16px;font-weight:650;font-size:13px}
+.eyebrow{font-size:11px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;color:var(--sub);margin:0 0 12px}
+.folder{font-size:13px;margin:17px 15px 6px;font-weight:600}
+.folder:before{content:'⌄';color:var(--sub);margin-right:8px}
+.file,.symbol{display:flex;align-items:center;border:0;text-align:left;width:calc(100% - 16px);padding:8px 9px 8px 24px;margin:2px 8px;font-size:13px;font-weight:450;gap:8px}
+.file:before{content:"py";font:700 10px var(--mono);color:var(--purple);padding:2px 3px;border-radius:4px;background:var(--lilac)}
+.file.active,.symbol.active{background:var(--pale);color:var(--accent);font-weight:650}
+.file:hover,.symbol:hover{background:var(--paper)}
+.file.active:hover,.symbol.active:hover{background:var(--pale)}
+.file.dirty:after{content:'';margin-left:auto;width:6px;height:6px;border-radius:50%;background:#c27219}
+.section{padding:18px 16px;border-bottom:1px solid var(--line)}
+.section:last-child{border-bottom:0}
+.files .section{border-top:1px solid var(--line);margin-top:22px;padding-bottom:10px}
+.symbol{padding-left:12px}
+.symbol:before{content:"ƒ";color:var(--purple);font-size:15px}
+.work{display:flex;flex-direction:column;min-width:0}
+.canvas{background:radial-gradient(#d9e7e2 .85px,transparent 1px) 0 0 / 17px 17px,#f9fcfb;position:relative;display:grid;align-items:center;min-height:255px;padding:4px 0}
+.canvas svg{display:block;width:100%;height:auto;max-height:350px}
+.edge{fill:none;stroke:#91aaa2;stroke-width:1.8}
+.edge.visited{stroke:#008967;stroke-width:3}
+.node{cursor:pointer;outline:none}
+.node>rect.card{stroke:#cadcd6;stroke-width:1.3;fill:#fff}
+.node:hover>rect.card,.node:focus-visible>rect.card{stroke:var(--purple);stroke-width:2}
+.node.visited>rect.card{fill:#e9f8f2;stroke:#008967}
+.node.active>rect.card{stroke:var(--accent);stroke-width:2.4}
+.node.active>rect.halo{fill:#d7efe5}
+.node text{font:600 14px var(--mono);fill:#1e3731}
+.node .type{font:12px system-ui;fill:#536961}
+svg text.path-name{font:600 12px var(--mono);fill:#4b655d}
+svg text.path-name.visited{fill:var(--accent)}
+svg text.terminal{font:600 11px var(--mono);fill:var(--sub)}
+.bar{border-block:1px solid var(--line);background:#fafcfb;padding:10px 16px;font-size:13px;flex-wrap:wrap;min-height:46px}
+.bar.done{background:var(--pale);color:#00634c}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:currentColor}
+.crumb{padding:10px 15px;font-size:12px;border-bottom:1px solid var(--line);min-height:46px;flex-wrap:wrap}
+.crumb code{font-size:13px}
+.crumb button{padding:3px 6px;font-size:12px;color:var(--purple)}
+.codebox{flex:1;overflow:auto;min-height:250px;max-height:440px;padding:14px 0;background:white;tab-size:4}
+.codebox pre{font-size:13px;line-height:1.95;margin:0;min-width:max-content}
+.line{display:block;padding:0 18px 0 0;border-left:3px solid transparent}
+.line.focus{background:#f6f4ff;border-left-color:#8e71e3}
+.line .num{display:inline-block;color:#83988f;width:48px;text-align:right;padding-right:15px;user-select:none}
+.kw{color:#723db1;font-weight:600}
+.str{color:#057454}
+.fn{color:#175aad}
+.comment{color:#6e817c}
+.inspector{border-left:1px solid var(--line);min-width:0}
+h1,h2,h3,p{margin:0}
+h2{font-size:19px;letter-spacing:-.4px}
+h3{font-size:14px}
+p{font-size:13px;color:var(--sub);margin-top:7px}
+.section .badge{margin-top:10px}
+.jump{display:block;font:12px var(--mono);color:var(--purple);padding:0;background:none;border:0;margin-top:8px;text-align:left;overflow-wrap:anywhere}
+.jump:hover{text-decoration:underline}
+.state{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center;margin-top:12px}
+.state code{font-weight:600;overflow-wrap:anywhere}
+.state .value{grid-column:1/-1;color:var(--sub);font:12px var(--mono)}
+.state .write{color:var(--purple)}
+.state .read{color:var(--accent)}
+.state small{font-weight:550}
+.wide{width:100%;font-size:13px;margin-top:16px}
+.note{border:1px solid #f1debb;border-radius:8px;padding:10px 12px;background:#fffbf2;color:#77501c;font-size:12px;margin:13px 0 0}
+footer{padding:11px 3px 0;color:var(--sub);font-size:12px;flex-wrap:wrap}
+footer .plain{font-size:12px;padding:3px}
+dialog{border:1px solid var(--line);border-radius:15px;color:var(--ink);width:min(760px,94vw);max-height:92dvh;padding:0;box-shadow:0 20px 82px #102e2930}
+dialog::backdrop{background:#102e2973}
+.dialog-top,.dialog-bottom{padding:16px 21px;display:flex;align-items:center;gap:10px;background:white}
+.dialog-top{border-bottom:1px solid var(--line)}
+.dialog-bottom{border-top:1px solid var(--line);position:sticky;bottom:0;flex-wrap:wrap;justify-content:flex-end}
+.dialog-content{padding:12px 21px}
+.diff{overflow:auto;margin-top:12px;border-radius:8px;border:1px solid var(--line)}
+.diff h3{padding:6px 12px;font:600 12px var(--mono)}
+.diff pre{font-size:12px;margin:0;line-height:1.75;min-width:max-content}
+.diff span{display:block;padding:1px 10px}
+.minus{background:#fff0ee;color:#963c31}
+.plus{background:#e8f8ef;color:#18684a}
+@media(min-width:1450px){.workspace{min-height:720px}.codebox pre{font-size:14px}}
+@media(max-width:1110px){.workspace{grid-template-columns:minmax(0,1fr) 260px}.files{grid-column:1/-1;display:flex;overflow:auto;align-items:center;gap:4px;border:0;border-bottom:1px solid var(--line);padding:6px}.files .panel-head,.files .folder,.files .section,.files .symbol{display:none}.file{width:auto;margin:0;padding:7px;flex-shrink:0}}
+@media(max-width:780px){.workspace{grid-template-columns:minmax(0,1fr)}.canvas{min-height:0;overflow:auto;display:block}.canvas svg{max-height:430px}.inspector{border:0;border-top:1px solid var(--line)}.codebox{max-height:270px;min-height:170px}.toolbar{gap:7px}.toolbar label{flex-wrap:wrap}.toolbar .question{margin:0}.toolbar button{font-size:12px}.toolbar .primary{margin-left:auto}.header-app,.separator{display:none}.badge{font-size:11px}header{gap:6px;min-height:59px;height:auto;flex-wrap:wrap;padding:9px}header strong{font-size:14px}.dialog-top,.dialog-content,.dialog-bottom{padding:12px}.codebox pre{font-size:12px}.crumb code{font-size:12px}.crumb{gap:4px}.line .num{width:34px;padding-right:8px}}
+</style>
+</head>
+<body>
+<header>
+<span class="brand"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M7 10v5q0 3 3 3h4M10 6h5q3 0 3 3v5"/></svg></span>
+<strong>LangGraph Builder</strong><span class="separator">/</span><span class="header-app">Приложение Python</span>
+<span class="badge amber push">Макет · без записи на диск</span>
+</header>
+<main>
+<div class="toolbar">
+<label>Точка входа<select id="entry"><option>support.graph:graph</option><option>support.audit:graph</option></select></label>
+<label class="question push"><span class="sub">Вопрос</span><select id="question" aria-label="Вопрос"><option>Привет</option><option>Что такое State?</option></select></label>
+<button class="primary" id="run">▶ &nbsp;Показать прогон</button>
+</div>
+<div class="workspace">
+<nav class="files" aria-label="Файлы проекта" id="files"></nav>
+<section class="work" aria-label="Схема и код">
+<div class="panel-head view-switch" role="group" aria-label="Вид схемы">
+<button id="mapView" aria-pressed="true">Карта Graphify</button>
+<button id="flowView" aria-pressed="false">Блок-схема</button>
+<span class="push badge green" id="count"></span></div>
+<div class="canvas" id="canvas"></div>
+<div id="status" role="status" class="bar"></div>
+<div class="crumb"><code id="filename"></code><button class="plain push" id="toNode">К блоку на схеме ↑</button></div>
+<div class="codebox" id="codebox"><pre id="code"></pre></div>
+</section>
+<aside class="inspector" id="inspector" aria-label="Свойства"></aside>
+</div>
+<footer><span id="foot"></span><button class="plain push" id="reset">↺ &nbsp;Сбросить пример</button></footer>
+</main>
+<dialog id="review" aria-labelledby="diffTitle">
+<div class="dialog-top"><h2 id="diffTitle">Переименование поля</h2><button class="plain push" aria-label="Закрыть" id="close">✕</button></div>
+<div class="dialog-content" id="patch"></div>
+<div class="dialog-bottom"><button id="cancel">Отмена</button><button id="apply" class="primary">Примерить в макете</button></div>
+</dialog>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const paths = ['graph.py','audit.py','nodes.py','routes.py','state.py','tools.py','test_graph.py']
+const fullPath = name => (name.startsWith('test_') ? 'tests/' : 'src/support/') + name
+// Graphify 0.9.133 via graph-map. Local symbols and their links in the seven example files.
+// Links use the source location of the import or call. Their direction was checked against Python.
+const indexSize = [17,31]
+const refs = {"State":["state.py",4],"choose":["routes.py",4],"assistant":["tools.py",6],"clean":["nodes.py",4],"test_clean":["test_graph.py",4],"graph.py":["graph.py",1],"audit.py":["audit.py",1]}
+const links = [
+  ["test_clean","clean","calls",5,"EXTRACTED"],
+  ["audit.py","clean","imports",3,"EXTRACTED"],
+  ["audit.py","State","imports",4,"EXTRACTED"],
+  ["graph.py","clean","imports",2,"EXTRACTED"],
+  ["graph.py","choose","imports",3,"EXTRACTED"],
+  ["graph.py","State","imports",4,"EXTRACTED"],
+  ["graph.py","assistant","imports",5,"EXTRACTED"],
+  ["clean","State","uses",4,"INFERRED"],
+  ["choose","State","uses",4,"INFERRED"]
+]
+// Registrations and routes from the same revision of the Python example, via ast.parse.
+const flows = {"graph.py":{"registrations":[["clean",8],["assistant",9]],"edges":[["START","clean","",10],["clean","choose","",11],["choose","END","short",11],["choose","assistant","ask",11],["assistant","END","",14]]},"audit.py":{"registrations":[["clean",7],["external:log_size",8]],"edges":[["START","clean","",9],["clean","log_size","",10],["log_size","END","",11]]}}
+
+const origin = Object.fromEntries(Object.entries(refs).map(([k,[f]])=>[k,f]))
+origin.log_size='audit.py'
+let mapMode=true, symbol='clean'
+const question=()=>$('question').value
+const size=()=>question().trim().length
+const long=()=>size()>8
+const flow=()=>flows[app()]
+const label=n=>refs[n] && n!=='State' && !n.endsWith('.py') ? n+'()' : n
+const inGraph=(n,f)=>flows[f].edges.some(([a,b])=>a===n || b===n)
+
+const types = {clean:'Узел Python',choose:'Роутер',assistant:'Агент LangChain',log_size:'Внешний вызов'}
+const escape = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+let audit=false, key='length', node='clean', file=origin.clean, step=0, timer
+const app = () => audit ? 'audit.py' : 'graph.py'
+const nodes = () => [...new Set(flow().edges.flatMap(([a,b])=>[a,b]))].filter(n=>!['START','END'].includes(n))
+const route = () => {
+  const path=[]
+  let from='START'
+  for(let i=0;i<flow().edges.length;i++){
+    const next=flow().edges.find(([a,,k])=>a===from && (!k || k===(long()?'ask':'short')))
+    if(!next || next[1]==='END')break
+    path.push(from=next[1])
+  }
+  return path
+}
+const switched = () => key==='char_count' ? 'length' : 'char_count'
+function sources(k) {
+  return {
+    'nodes.py':`from .state import State
+
+
+def clean(state: State) -> dict:
+    text = state["question"].strip()
+    return {"text": text, "${k}": len(text)}
+`,
+    'routes.py':`from .state import State
+
+
+def choose(state: State) -> str:
+    if state["${k}"] <= 8:
+        return "short"
+    return "ask"
+`,
+    'state.py':`from typing import TypedDict
+
+
+class State(TypedDict, total=False):
+    question: str
+    text: str
+    ${k}: int
+`,
+    'test_graph.py':`from support.nodes import clean
+
+
+def test_clean():
+    result = clean({"question": "Привет"})
+    assert result["${k}"] == 6
+`,
+    'graph.py':`from langgraph.graph import START, END, StateGraph
+from .nodes import clean
+from .routes import choose
+from .state import State
+from .tools import assistant
+
+builder = StateGraph(State)
+builder.add_node(clean)
+builder.add_node(assistant)
+builder.add_edge(START, "clean")
+builder.add_conditional_edges("clean", choose, {
+    "short": END, "ask": "assistant"
+})
+builder.add_edge("assistant", END)
+graph = builder.compile()`,
+    'audit.py':`from langgraph.graph import START, END, StateGraph
+from external_audit import log_size
+from .nodes import clean
+from .state import State
+
+builder = StateGraph(State)
+builder.add_node(clean)
+builder.add_node("log_size", log_size)
+builder.add_edge(START, "clean")
+builder.add_edge("clean", "log_size")
+builder.add_edge("log_size", END)
+graph = builder.compile()`,
+    'tools.py':`from langchain.agents import create_agent
+
+agent = create_agent(model="openai:gpt-4.1-mini")
+
+
+def assistant(state):
+    request = {"role": "user", "content": state["text"]}
+    reply = agent.invoke({"messages": [request]})
+    return {"text": reply["messages"][-1].content}`
+  }
+}
+function syntax(line) {
+  return line.split(/("[^"]*"|\b(?:from|import|def|return|if|class|assert|False|int|str|dict|len|State|StateGraph|create_agent)\b)/g)
+    .map((s,i)=>i%2 ? '<span class="'+(s.startsWith('"')?'str':/^(len|State|StateGraph|create_agent)$/.test(s)?'fn':'kw')+'">'+escape(s)+'</span>' : escape(s)).join('')
+}
+function renderCode() {
+  $('filename').textContent=fullPath(file)
+  const focusName=mapMode?symbol:node
+  const relevant=origin[focusName]===file
+  $('toNode').hidden=!relevant
+  const lines=sources(key)[file].trimEnd().split('\n')
+  $('code').innerHTML=lines.map((s,i)=>{
+    const focus=relevant && (focusName==='log_size'?s.includes('log_size'):focusName.endsWith('.py')?s.includes('add_'):i+1>=refs[focusName][1])
+    return '<span class="line'+(focus?' focus':'')+'"><span class="num">'+(i+1)+'</span>'+syntax(s)+'</span>'
+  }).join('')
+  $('codebox').scrollTop=0
+  $('codebox').scrollLeft=0
+}
+function renderFiles(){
+  const scroll=$('files').scrollLeft
+  $('files').innerHTML='<div class="panel-head">Файлы проекта</div><div class="folder">src / support</div>'+
+    paths.map(f=>(f==='test_graph.py'?'<div class="folder">tests</div>':'')+
+    `<button data-file="${f}" class="file ${file===f?'active':''} ${key!=='length' && sources('length')[f]!==sources(key)[f]?'dirty':''}">${f}</button>`).join('')+
+    '<div class="section"><div class="eyebrow">Функции графа</div>'+nodes().map(n=>`<button data-node="${n}" class="symbol ${n===(mapMode?symbol:node)?'active':''}">${n}</button>`).join('')+'</div>'
+  const active=$('files').querySelector('.file.active')
+  const nav=$('files')
+  nav.scrollLeft=scroll
+  if(active && nav.scrollWidth>nav.clientWidth){
+    const bounds=nav.getBoundingClientRect(), item=active.getBoundingClientRect()
+    if(item.left<bounds.left || item.right>bounds.right)nav.scrollLeft+=item.left-bounds.left-8
+  }
+}
+// Hand-positioned layout for this design sample. All links come from the Graphify snapshot.
+const compact=matchMedia('(max-width:600px)')
+compact.addEventListener('change',()=>mapMode?codeMap():diagram())
+function codeMap(){
+  const small=compact.matches
+  const positions=small?{test_clean:[13,16], 'audit.py':[13,108], 'graph.py':[13,200],
+    clean:[230,16], choose:[230,108], assistant:[230,200], State:[230,292]}:{test_clean:[19,16], 'audit.py':[19,110], 'graph.py':[19,204],
+    clean:[265,16], choose:[265,110], assistant:[265,204], State:[505,63]}
+  const colors={imports:'#6646be',calls:'#00765c',uses:'#ad620c'}
+  const visible=links.filter(([a,b])=>!(a.endsWith('.py') && b==='State'))
+  const defs=Object.entries(colors).map(([kind,c])=>`<marker id="arrow-${kind}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.6" markerHeight="5.6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="${c}"/></marker>`).join('')
+  const paths=visible.map(([a,b,kind,line,confidence])=>{
+    const [x,y]=positions[a], [u,v]=positions[b]
+    const first=y+31+(a==='graph.py'?({clean:-16,choose:0,assistant:16})[b]:0)
+    const last=v+31+(b==='clean'?({test_clean:-16,'audit.py':0,'graph.py':16})[a]:b==='State'?(a==='clean'?-10:10):0)
+    const mid=x+166+(u-x-166)*(a==='graph.py' && b==='clean' ? .48 : .5)
+    const path=small && b==='State'
+      ? `M${x+166} ${first} H${a==='clean'?420:408} V${last} H${u+168}`
+      : `M${x+166} ${first} C${mid+15} ${first} ${mid-15} ${last} ${u-2} ${last}`
+    return `<path class="link ${kind} ${[a,b].includes(symbol)?'selected':'dim'}" d="${path}" marker-end="url(#arrow-${kind})"><title>${label(a)} → ${label(b)} · ${kind} · L${line} · ${confidence}</title></path>`
+  }).join('')
+  const cards=Object.entries(positions).map(([n,[x,y]])=>{
+    const [f,l]=refs[n],selected=n===symbol
+    return `<g transform="translate(${x} ${y})" class="node ${selected?'active':''}" role="button" tabindex="0" data-symbol="${n}" aria-pressed="${selected}" aria-label="${label(n)}">
+      <rect class="halo" x="-4" y="-4" width="174" height="70" rx="14" fill="none"/>
+      <rect class="card" width="166" height="62" rx="11"/>
+      <circle class="pin" cx="15" cy="21" r="3.6"/><text x="26" y="26">${label(n)}</text>
+      <text class="type" x="13" y="47">${n.endsWith('.py')?'Точка входа':f+' · '+l}</text></g>`
+  }).join('')
+  $('canvas').innerHTML=`<svg viewBox="0 0 ${small?'432 372':'692 282'}" role="group" aria-label="Связи из Graphify"><defs>${defs}</defs>${paths}${cards}
+    <g transform="translate(${small?'-493 127':'0 0'})">${['imports','calls','uses'].map((k,i)=>`<path class="link ${k}" d="M510 ${168+i*29}h26"/><text class="legend" x="545" y="${172+i*29}">${['Импорт','Вызов','Предположение'][i]}</text>`).join('')}</g></svg>`
+  $('count').textContent=visible.length+' из '+indexSize[1]+' связей'
+  $('status').className='bar'
+  $('status').textContent='Graphify 0.9.133 · '+indexSize[0]+' элементов. Выберите функцию или откройте блок-схему.'
+}
+function mapInspector(){
+  const [f,l]=refs[symbol]
+  const related=links.filter(([a,b])=>a===symbol || b===symbol)
+  const targets=Object.keys(flows).filter(f=>symbol===f||inGraph(symbol,f)||symbol==='State')
+  const description={clean:'Одна функция в двух графах. Тест вызывает её напрямую.',State:'Общая схема полей. Дополнительные импорты перечислены ниже.',test_clean:'Проверяет результат clean на коротком вопросе.',choose:'Определяет маршрут в графе поддержки.',assistant:'Передаёт текст агенту LangChain.'}[symbol] || 'Модуль собирает и экспортирует граф.'
+  $('inspector').innerHTML=`<div class="panel-head">Карта кода</div>
+    <div class="section"><h2><code>${label(symbol)}</code></h2>
+      <button class="jump" data-source>${f} · стр. ${l} ↗</button>
+      <p>${description}</p>
+      ${targets.map(t=>`<button class="wide" data-open="${t}">К схеме · ${t} →</button>`).join('')}</div>
+    <div class="section"><h3>Связи в примере</h3>
+      ${related.map(([a,b,k,line,c])=>`<div class="usage"><button class="jump" data-symbol="${a===symbol?b:a}">${label(a)} → ${label(b)}</button>
+        <small>${k} · ${origin[a]}:${line}</small><small class="${c==='INFERRED'?'amber':''}">${c==='INFERRED'?'Предположение':'Подтверждено в коде'}</small></div>`).join('')}</div>
+    <div class="section"><p id="info">Связи указывают на зависимости. Порядок шагов определяют регистрации и переходы в Python.</p></div>`
+}
+function diagram(){
+  const small=compact.matches
+  const moving=step>0, complete=step>route().length
+  const green='#008967', gray='#91aaa2'
+  function edge(d,active,label='',x=0,y=0){
+    return `<path class="edge ${active?'visited':''}" d="${d}" marker-end="url(#${active?'passed':'next'})"/>`+
+      (label?`<text class="path-name ${active?'visited':''}" x="${x}" y="${y}">${label}</text>`:'')
+  }
+  function box(n,x,y,w=152){
+    const current=n===node, visited=route().slice(0,step).includes(n)
+    const color=n==='assistant'?green:n==='log_size'?'#9c5e0e':'#6343b3'
+    return `<g transform="translate(${x} ${y})" class="node ${current?'active':''} ${visited?'visited':''}" role="button" tabindex="0" data-node="${n}" aria-label="Узел ${n}" aria-pressed="${current}">
+      <rect class="halo" x="-4" y="-4" width="${w+8}" height="76" rx="16" fill="none"/>
+      <rect class="card" width="${w}" height="68" rx="12"/>
+      <rect x="11" y="13" width="7" height="7" rx="2" fill="${color}"/>
+      <text x="25" y="23">${n}</text><text class="type" x="12" y="49">${visited && n==='clean'?key+' = '+size():visited && n==='choose'?(long()?'→ ask':'→ short'):types[n]}</text></g>`
+  }
+  function terminal(x,y,label,active){
+    return `<circle cx="${x}" cy="${y}" r="11" fill="white" stroke="${active?green:gray}" stroke-width="2"/><circle cx="${x}" cy="${y}" r="5" fill="${active?green:gray}"/><text class="terminal" text-anchor="middle" x="${x}" y="${y+(label==='END'&&!small?-22:31)}">${label}</text>`
+  }
+  $('canvas').innerHTML=`<svg viewBox="0 0 ${small?'404 320':'692 242'}" role="group" aria-label="Маршруты графа">
+  <defs>${[['next',gray],['passed',green]].map(([id,color])=>`<marker id="${id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="${color}"/></marker>`).join('')}</defs>
+  ${small?terminal(44,52,'START',moving)+terminal(54,272,'END',complete):terminal(38,93,'START',moving)+terminal(654,93,'END',complete)}
+  ${flow().edges.map(([a,b,k])=>{
+    const path=small?{
+      START:'M56 52H145',clean:'M221 86V126',log_size:'M145 160H54V260',
+      short:'M145 160H54V260',ask:'M252 194V213H301V238',assistant:'M225 272H66'
+    }[k||a]:{
+      START:'M50 93H94',clean:'M246 93H299',log_size:'M451 93H642',
+      short:'M451 93H642',ask:'M375 127V178Q375 190 388 190H473',
+      assistant:'M625 190H642Q654 190 654 178V106'
+    }[k||a]
+    const seq=['START',...route(),'END'].slice(0,step+1)
+    return edge(path,seq.includes(a)&&seq[seq.indexOf(a)+1]===b,k,k==='short'?(small?76:515):(small?309:386),k==='short'?(small?150:81):(small?208:165))
+  }).join('')}
+  ${small?box('clean',145,18)+box(audit?'log_size':'choose',145,126):box('clean',94,59)+box(audit?'log_size':'choose',299,59)}
+  ${audit?'':small?box('assistant',225,238):box('assistant',473,156)}
+  </svg>`
+}
+function renderInspector(){
+  const partial=node==='log_size'
+  const reads={clean:['question'],choose:[key],assistant:['text'],log_size:[]}[node]
+  const writes={clean:['text',key],choose:[],assistant:['text'],log_size:[]}[node]
+  const values={question:JSON.stringify(question()),text:JSON.stringify(question().trim()),[key]:String(size())}
+  const line=flow().registrations.find(([n])=>n===node || n==='external:'+node)?.[1] || flow().edges.find(([,b])=>b===node)?.[3]
+  const seen=route().slice(0,step).includes(node)
+  const note={clean:'Убирает пробелы, возвращает текст и число символов.',choose:'До 8 символов включительно → short. Длинный вопрос → ask.',assistant:'create_agent получает текст вопроса и возвращает ответ модели.',log_size:'Реализация во внешнем пакете external_audit. В редакторе доступно место импорта.'}[node]
+  const fields=(list,mode)=>list.map(k=>`<div class="state"><code>${k}</code><small class="${mode}">${mode==='read'?'↓ Читает':'↑ Пишет'}</small>${seen?'<span class="value">'+(node==='assistant'&&mode==='write'?'«State — состояние графа» · пример':values[k])+'</span>':''}</div>`).join('')
+  $('inspector').innerHTML=`<div class="panel-head">Свойства узла</div>
+    <div class="section"><h2 class="symbol-title"><code>${node}</code></h2>
+      <button class="jump" data-source>${origin[node]} · стр. ${partial?2:refs[node][1]} ↗</button>
+      <span class="badge ${partial?'amber':''}">${partial?'Частично':'Из Python'}</span>
+      <p>${note}</p>
+      <button class="jump" data-registration>Регистрация · ${app()}:${line} ↗</button></div>
+    <div class="section"><h3>Поля State</h3>${fields(reads,'read')}${fields(writes,'write')}
+      ${partial?'<div class="note">Поля неизвестны. Проверьте контракт функции вручную.</div>':''}
+      ${(reads.includes(key)||writes.includes(key))?`<button class="wide" id="rename">Переименовать поле</button>
+      <p><code>${key} → ${switched()}</code></p>`:''}</div>
+    <div class="section"><div class="eyebrow">Где используется</div>${Object.keys(flows).filter(f=>inGraph(node,f)).map(f=>`<button class="jump" data-graph="${f}">support.${f.split('.')[0]}:graph ↗</button>`).join('')}
+    ${node==='clean'?'<p>Изменения затронут оба графа.</p>':''}</div>`
+}
+function render(){
+  renderFiles();renderCode()
+  $('mapView').setAttribute('aria-pressed',String(mapMode))
+  $('flowView').setAttribute('aria-pressed',String(!mapMode))
+  $('foot').textContent=key==='length'?'Два графа · Семь файлов · Данные примера':'В макете изменены 4 файла · 1 внешняя зависимость требует проверки'
+  if(mapMode){codeMap();mapInspector();return}
+  diagram();renderInspector()
+  $('count').textContent=flow().registrations.length+' узла'+(audit?'':' + роутер')
+  $('status').className='bar'+(step?' done':'')
+  const sequence=route()
+  const msg={clean:'clean · '+key+' = '+size(),choose:'choose · '+size()+(long()?' > 8 → ask':' ≤ 8 → short'),
+    assistant:'assistant · пример ответа без обращения к модели',log_size:'log_size · поля неизвестны'}
+  $('status').textContent=step===0?'Выберите блок, чтобы открыть его функцию.':step<=sequence.length?msg[sequence[step-1]]:
+    'Пример · '+sequence.join(' → ')+' → END · '+(audit?'внешний вызов пропущен':(long()?'ask':'short')+' · '+key+' = '+size())
+}
+function stop(){
+  clearTimeout(timer); step=0;$('run').disabled=false
+}
+function selectGraph(next,selected='clean'){
+  stop();mapMode=false;audit=next
+  $('entry').selectedIndex=Number(audit)
+  choose(inGraph(selected,app())?selected:'clean')
+}
+function choose(n){
+  node=n;file=origin[n];render()
+}
+function selectSymbol(n){
+  stop();mapMode=true;symbol=n;file=origin[n]
+  if(n.endsWith('.py'))audit=n==='audit.py'
+  if(['choose','assistant'].includes(n))audit=false
+  $('entry').selectedIndex=Number(audit)
+  render()
+}
+function selectFile(f){
+  if(mapMode || f==='test_graph.py' || f==='state.py')return selectSymbol(Object.keys(refs).find(k=>origin[k]===f))
+  if(f==='audit.py'||f==='graph.py')selectGraph(f==='audit.py')
+  if(audit && (f==='routes.py'||f==='tools.py'))selectGraph(false)
+  const match=nodes().find(n=>origin[n]===f)
+  if(match)node=match
+  file=f;render()
+}
+function showReview(){
+  const next=switched(), a=sources(key), b=sources(next)
+  $('patch').innerHTML=`<h3><code>${key} → ${next}</code></h3>
+    <p>4 файла · 2 графа · 1 место для ручной проверки</p>`+
+    ['state.py','nodes.py','routes.py','test_graph.py'].map(f=>{
+      const from=a[f].split('\n'),to=b[f].split('\n')
+      const i=from.findIndex((s,i)=>s!==to[i])
+      return `<div class="diff"><h3>${fullPath(f)} · ${i+1}</h3><pre><span class="minus">− ${escape(from[i])}</span><span class="plus">+ ${escape(to[i])}</span></pre></div>`
+    }).join('')+
+    '<div class="note"><b>Проверить вручную · support.audit:graph</b><br>Тело log_size недоступно. Запись на диск заблокирована до проверки контракта. Примерить изменения можно в памяти макета.</div>'
+  $('review').showModal()
+}
+$('entry').onchange=e=>selectGraph(e.target.selectedIndex===1,mapMode?symbol:node)
+$('mapView').onclick=()=>{if(!mapMode)selectSymbol(refs[node]?node:app())}
+$('flowView').onclick=()=>selectGraph(audit,mapMode?symbol:node)
+$('question').onchange=()=>{stop();render()}
+$('run').onclick=()=>{
+  stop();mapMode=false;$('run').disabled=true
+  function advance(){
+    step++
+    if(step<=route().length)choose(route()[step-1])
+    else {render();$('run').disabled=false;return}
+    timer=setTimeout(advance,850)
+  }
+  advance()
+}
+$('reset').onclick=()=>{key='length';audit=false;node='clean';$('question').selectedIndex=0;selectSymbol('clean')}
+$('apply').onclick=()=>{key=switched();$('review').close();selectGraph(audit)}
+$('close').onclick=$('cancel').onclick=()=>$('review').close()
+function focusBlock(){
+  const target=mapMode?'data-symbol="'+symbol+'"':'data-node="'+node+'"'
+  const group=$('canvas').querySelector('['+target+']')
+  group.focus();group.scrollIntoView({block:'nearest',inline:'nearest'})
+}
+$('toNode').onclick=focusBlock
+document.addEventListener('keydown',e=>{
+  if(e.target.matches('g[role="button"]')&&['Enter',' '].includes(e.key)){
+    e.preventDefault()
+    if(mapMode)selectSymbol(e.target.dataset.symbol)
+    else choose(e.target.dataset.node)
+    focusBlock()
+  }
+})
+document.addEventListener('click',e=>{
+  const target=e.target.closest('[data-node],[data-file],[data-symbol],[data-open],[data-source],[data-graph],[data-registration],#rename')
+  if(!target)return
+  if(target.id==='rename')showReview()
+  else if(target.dataset.open)selectGraph(target.dataset.open==='audit.py',symbol)
+  else if(target.dataset.symbol)selectSymbol(target.dataset.symbol)
+  else if(target.dataset.node)selectGraph(audit,target.dataset.node)
+  else if(target.dataset.file)selectFile(target.dataset.file)
+  else if(target.dataset.graph)selectGraph(target.dataset.graph==='audit.py',node)
+  else if(target.hasAttribute('data-registration')){
+    file=app();render()
+    const line=Number(target.textContent.match(/:(\d+)/)[1])
+    const anchor=$('code').children[line-1]
+    anchor.classList.add('focus');anchor.scrollIntoView({block:'nearest'})
+  }else{
+    file=origin[mapMode?symbol:node];render()
+    $('codebox').scrollIntoView({block:'nearest'})
+  }
+})
+render()
+</script>
+</body>
+</html>

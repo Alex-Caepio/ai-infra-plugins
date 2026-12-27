@@ -15,12 +15,13 @@ fn usage() -> &'static str {
     concat!(
         "ai-infra-mod ",
         env!("CARGO_PKG_VERSION"),
-        " — Unified AI-Infrastructure suite CLI, 80-tool MCP multiplexer, & lifecycle hook router\n\n",
+        " — Unified AI-Infrastructure suite CLI, 86-tool MCP multiplexer, & lifecycle hook router\n\n",
         "USAGE:\n",
         "  ai-infra-mod status [--project <dir>] [--json]\n",
         "  ai-infra-mod mcp\n",
         "  ai-infra-mod hook [antigravity|agy|claude|codex|cursor] <role> [OPTIONS]\n",
-        "  ai-infra-mod <graph|orch|context|skill|guard|skillcache> [SUBSYSTEM_ARGS...]\n",
+        "  ai-infra-mod <graph|orch|context|skill|guard|skillcache|langgraph> [SUBSYSTEM_ARGS...]\n",
+        "  ai-infra-mod langgraph <plan|create|check|lab|project-plan|project-create|project-inspect|project-edit> --project <dir> [OPTIONS]\n",
         "  ai-infra-mod --help | --version\n"
     )
 }
@@ -114,7 +115,7 @@ pub fn run_status(args: &[String]) -> Result<i32, String> {
         }
         for b in &backends {
             println!(
-                "  [{:<5}] {:<22} {} ({})",
+                "  [{:<10}] {:<22} {} ({})",
                 b.kind.cli_namespace(),
                 b.kind.id(),
                 if b.available { "ready" } else { "missing" },
@@ -158,15 +159,15 @@ pub fn dispatch(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "hook" => hooks::run(rest),
-        "graph" => passthrough(BackendKind::Graph, rest),
-        "orch" => passthrough(BackendKind::Orch, rest),
-        "context" => passthrough(BackendKind::Context, rest),
-        "skill" => passthrough(BackendKind::Skill, rest),
-        "guard" => passthrough(BackendKind::Guard, rest),
-        "skillcache" => passthrough(BackendKind::SkillCache, rest),
-        other => Err(format!(
-            "Unknown subcommand `{other}`. Run `ai-infra-mod --help`."
-        )),
+        other => {
+            let kind = BackendKind::ALL
+                .into_iter()
+                .find(|kind| kind.cli_namespace() == other)
+                .ok_or_else(|| {
+                    format!("Unknown subcommand `{other}`. Run `ai-infra-mod --help`.")
+                })?;
+            passthrough(kind, rest)
+        }
     }
 }
 

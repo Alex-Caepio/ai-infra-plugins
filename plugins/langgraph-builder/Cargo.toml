@@ -1,0 +1,19 @@
+[package]
+name = "langgraph-builder"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "Apache-2.0"
+description = "Generate standalone Python LangGraph agents from validated JSON via CLI or stdio MCP"
+
+[dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+percent-encoding = "2"
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -12,7 +12,7 @@ const api = '/api/codex/'
 async function request(path, body, signal) {
   const options = { cache: 'no-store', signal }
   if (body) Object.assign(options, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-ai-infra-view': '1' },
+    method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', 'x-ai-infra-view': '1' },
     body: JSON.stringify(body),
   })
   const response = await fetch(path, options)
@@ -553,6 +553,35 @@ function moduleResult(output, action, { data, empty }) {
   output.append(details)
 }
 
+// On phones the same navigation and conversation controls expand above
+// the builder. Keep the existing tablist and its keyboard shortcuts.
+function mountNavigation(lab, signal) {
+  const toggle = el('button', '☰', 'builder-navigation')
+  toggle.slot = 'navigation'
+  toggle.setAttribute('aria-label', 'Навигация Codex')
+  toggle.setAttribute('aria-controls', 'workspace-header workspace-views')
+  toggle.setAttribute('aria-expanded', 'false')
+  lab.append(toggle)
+  const active = $('nav [aria-selected=true]')
+  function expand(open) {
+    toggle.setAttribute('aria-expanded', String(open))
+    if (open) active.focus()
+    else toggle.focus({ preventScroll: true })
+  }
+  toggle.onclick = () => expand(toggle.getAttribute('aria-expanded') !== 'true')
+  active.addEventListener('click', () => {
+    if (toggle.offsetWidth) expand(false)
+  }, { signal })
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && toggle.offsetWidth && toggle.getAttribute('aria-expanded') === 'true'
+        && (event.target === toggle || event.target.closest('.masthead,nav'))) {
+      event.preventDefault()
+      expand(false)
+    }
+  }, { signal })
+  if (toggle.offsetWidth && document.activeElement === active) toggle.focus()
+}
+
 function renderModule(spec) {
   const panel = $('#module')
   const { signal } = moduleController = new AbortController()
@@ -563,18 +592,39 @@ function renderModule(spec) {
   const cards = el('div', null, 'cards'), initial = []
   panel.replaceChildren(heading, el('p', spec.description, 'muted'), cards)
   panel.scrollTop = 0
+  if (spec.id === 'langgraph-builder') {
+    const lab = el('div', null, 'builder-workspace')
+    const more = el('details', null, 'builder-actions')
+    more.append(el('summary', 'Дополнительные инструменты LangGraph'), heading, panel.querySelector('p'), cards)
+    panel.replaceChildren(lab, more)
+    import('./lab.mjs').then(({ mountLab }) => {
+      if (signal.aborted) return
+      mountLab(lab, { cwd: root, sessionId, signal })
+      mountNavigation(lab, signal)
+    }).catch(() => { lab.textContent = 'Не удалось загрузить LangGraph Lab.' })
+  }
   for (const action of spec.actions) {
     const form = el('form'), output = el('div', null, 'result')
-    const row = el('div', null, 'row'), button = el('button', action.initial && !action.fields.length ? 'Refresh' : 'Run')
+    const secrets = []
+    const row = el('div', null, 'row'), button = el('button', action.submitLabel ?? (action.initial && !action.fields.length ? 'Refresh' : 'Run'))
     row.append(el('h2', action.label), button)
     form.append(row)
+    if (action.hint) form.append(el('p', action.hint, 'muted'))
     for (const field of action.fields) {
       const fieldLabel = el('label', field.label)
       const input = el(field.options ? 'select' : 'input')
       input.name = field.name
       if (field.options) for (const option of field.options) input.add(new Option(option, option))
       else input.placeholder = field.placeholder
-      input.value = field.initial
+      if (field.type === 'password') {
+        input.type = 'password'
+        input.autocomplete = 'new-password'
+        input.spellcheck = false
+        input.autocapitalize = 'none'
+        input.required = true
+        secrets.push(input)
+        signal.addEventListener('abort', () => { input.value = '' }, { once: true })
+      } else input.value = field.initial
       fieldLabel.append(input)
       form.append(fieldLabel)
     }
@@ -585,16 +635,19 @@ function renderModule(spec) {
       if (signal.aborted || button.disabled) return
       button.disabled = true
       output.replaceChildren(el('p', 'Running…', 'muted'))
-      const inputs = Object.fromEntries(new FormData(form))
+      const inputs = Object.fromEntries(action.fields.map(({ name }) => [name, form.elements.namedItem(name).value]))
+      for (const input of secrets) input.value = ''
       try {
         const data = await request('/ai-infra/modules/' + spec.id + '/' + action.id, { cwd: root, sessionId, inputs }, signal)
-        if (!signal.aborted) moduleResult(output, action, data)
+        if (signal.aborted) return
+        if (secrets.length) output.replaceChildren(el('p', data.data?.message, 'muted'))
+        else moduleResult(output, action, data)
       } catch (error) {
         if (!signal.aborted) output.replaceChildren(el('p', error.message, 'error'))
       } finally { button.disabled = false }
     }
     form.onsubmit = event => { event.preventDefault(); run() }
-    if (action.initial) initial.push(run)
+    if (action.initial && !secrets.length) initial.push(run)
   }
   refresh.onclick = async () => {
     refresh.disabled = true

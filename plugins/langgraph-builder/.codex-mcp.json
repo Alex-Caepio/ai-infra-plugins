@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "langgraph-builder": {
+      "command": "./bin/langgraph-builder",
+      "args": [
+        "mcp"
+      ],
+      "cwd": ".",
+      "tool_timeout_sec": 60
+    }
+  }
+}

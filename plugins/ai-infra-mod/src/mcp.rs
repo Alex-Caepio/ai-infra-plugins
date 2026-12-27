@@ -177,6 +177,8 @@ fn enrich_annotations(name: &str, existing: Option<&Value>) -> Value {
         (Some(r), Some(d)) => (r, d),
         _ => match name {
             "mod_status"
+            | "langgraph_plan"
+            | "langgraph_check"
             | "system_catalog"
             | "system_locate"
             | "system_impact"
@@ -193,17 +195,24 @@ fn enrich_annotations(name: &str, existing: Option<&Value>) -> Value {
             _ => (base_ro.unwrap_or(false), base_destr.unwrap_or(false)),
         },
     };
-    json!({
+    let mut hints = json!({
         "readOnlyHint": ro,
         "destructiveHint": destr,
         "openWorldHint": base_open
-    })
+    });
+    if let Some(idempotent) = existing.and_then(|v| v["idempotentHint"].as_bool()) {
+        hints["idempotentHint"] = json!(idempotent);
+    }
+    hints
 }
 
 fn mod_status_tool() -> Value {
     json!({
         "name": "mod_status",
-        "description": "Report availability, binary paths, versions, tool counts, and active root containment status across all 6 AI-Infrastructure subsystems (graph-map, system-orchestration, context-graph, skill-foundry, agent-guardrails, skillcache).",
+        "description": format!(
+            "Report availability, binary paths, versions, tool counts, and active root containment across {}.",
+            BackendKind::ALL.map(BackendKind::id).join(", ")
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -254,7 +263,9 @@ impl Multiplexer {
                 let exposed_name = if routes.contains_key(&backend_tool_name) {
                     let aliased = format!("{}_{}", proc.kind.cli_namespace(), backend_tool_name);
                     if routes.contains_key(&aliased) {
-                        return Err(format!("Duplicate MCP tool name `{aliased}` across backends"));
+                        return Err(format!(
+                            "Duplicate MCP tool name `{aliased}` across backends"
+                        ));
                     }
                     tool["name"] = json!(aliased);
                     let existing_desc = tool["description"].as_str().unwrap_or("").trim_end();
@@ -336,7 +347,10 @@ impl Multiplexer {
                         *backend = respawned;
                         out
                     } else {
-                        Err(format!("Backend `{}` crashed and failed to restart", meta.kind.id()))
+                        Err(format!(
+                            "Backend `{}` crashed and failed to restart",
+                            meta.kind.id()
+                        ))
                     }
                 }
             }
@@ -624,7 +638,11 @@ pub fn serve_stdio() -> Result<(), String> {
                             "name": "ai-infra-mod",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Unified AI-Infrastructure MCP multiplexer (80 tools across graph-map, system-orchestration, context-graph, skill-foundry, agent-guardrails, and skillcache, plus mod_status). Pass explicit `project`/`root` or set AI_INFRA_ROOT / MCP roots."
+                        "instructions": format!(
+                            "AI Infrastructure provides {} tools including mod_status across {}. Pass explicit `project`/`root` or set AI_INFRA_ROOT / MCP roots.",
+                            mux.ordered_tools.len(),
+                            BackendKind::ALL.map(BackendKind::id).join(", ")
+                        )
                     }
                 })
             }

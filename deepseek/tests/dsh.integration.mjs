@@ -66,6 +66,12 @@ for (const unified of [true, false]) {
       calls.push(['mcp__' + id + '__load_tools', { tools: names }])
       expected.push(...names.map(name => 'mcp__' + id + '__' + name))
     }
+    const server = unified ? catalog.default : 'langgraph-builder'
+    const spec = {
+      spec_version: 1, name: 'dsh-demo', template: 'tool-loop', goal: 'Answer from the local handbook',
+      model: 'fake', max_rounds: 3, max_attempts: 2, timeout_seconds: 30,
+    }
+    calls.push([`mcp__${server}__langgraph_plan`, { project: cwd, spec }])
     calls.push([unified ? 'mcp__ai-infra-mod__mod_status' : 'mcp__graph-map__graph_status', {}])
     calls.push(['subagent', { description: 'Check roster enforcement', prompt: 'Return OK' }])
     calls.push(['bash', { command: 'git clean --dry-run --force', description: 'Dry run' }])
@@ -86,20 +92,39 @@ for (const unified of [true, false]) {
     }
     const { results, report } = await turn(calls, cwd)
     assert.equal(report.contextSeen, true)
-    assert.equal(report.skills.length, unified ? 19 : 52)
+    assert.equal(report.skills.length, unified ? 20 : 53)
+    assert.ok(report.skills.includes('build-langgraph-agent'))
+    for (const operation of ['plan', 'create', 'check', 'project_plan', 'project_create', 'project_inspect']) {
+      assert.ok(report.tools.includes(`mcp__${server}__langgraph_${operation}`))
+    }
     for (const name of expected) assert.ok(report.tools.includes(name), name)
     for (const result of results.slice(0, -3)) assert.equal(result.status, 'completed', result.result)
+    const plan = JSON.parse(results.at(-5).result)
+    assert.ok(plan.plan_id)
+    assert.ok(!existsSync(join(cwd, 'agents', spec.name)))
     const status = JSON.parse(results.at(-4).result)
     if (unified) {
-      assert.equal(status.total_tools, 80)
+      assert.equal(status.total_tools, catalog.plugins[catalog.default].tools)
       assert.equal(status.active_root, cwd)
       assert.equal(status.restricted_mode, true)
-      assert.equal(status.subsystems.filter(sub => sub.available).length, 6)
+      assert.equal(status.subsystems.filter(sub => sub.available).length, 7)
     } else assert.equal(status.tool.available, true)
     assert.match(results.at(-3).result, /general-purpose.*not listed/)
     assert.match(results.at(-2).result, /blocked by agent-guardrails/)
     assert.match(results.at(-1).result, /blocked_globs/)
     assert.ok(!existsSync(join(cwd, 'blocked.txt')))
+    // Load the tools in a fresh session to prove the plan survives a restart.
+    const created = await turn([
+      [`mcp__${server}__load_tools`, { tools: ['langgraph_create', 'langgraph_check'] }],
+      [`mcp__${server}__langgraph_create`, { project: cwd, spec, plan_id: plan.plan_id }],
+      [`mcp__${server}__langgraph_check`, { project: cwd, name: spec.name }],
+    ], cwd)
+    for (const result of created.results) assert.equal(result.status, 'completed', result.result)
+    assert.equal(JSON.parse(created.results[1].result).outcome, 'created')
+    assert.ok(existsSync(join(cwd, 'agents', spec.name, 'agent', 'tools.py')))
+    const checked = JSON.parse(created.results[2].result)
+    assert.deepEqual(checked.issues, [])
+    assert.deepEqual(checked.changed_files, [])
     const elsewhere = join(dir, 'another project')
     mkdirSync(elsewhere)
     const other = await turn([calls[1]], elsewhere)

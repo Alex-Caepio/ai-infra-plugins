@@ -89,6 +89,7 @@ jobs:
           - ai-infra-mod
           - context-graph
           - graph-map
+          - langgraph-builder
           - skill-foundry
           - skillcache
           - system-orchestration
@@ -118,6 +119,40 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
         run: cargo test --workspace --locked
+      - name: Generate and test LangGraph templates and visual agents offline
+        if: matrix.plugin == 'langgraph-builder'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/langgraph"
+          py="$RUNNER_TEMP/langgraph/bin/python"
+          "$py" -m pip install -r templates/flow/requirements.lock -r lab/deepseek.lock langchain-ollama==1.2.0
+          "$py" tests/verify_generated.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
+          "$py" -B tests/verify_flow.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
+          BUILDER_BIN="$CARGO_TARGET_DIR/debug/langgraph-builder" "$py" -B tests/test_flow_lab.py -v
+          BUILDER_BIN="$CARGO_TARGET_DIR/debug/langgraph-builder" "$py" -B tests/test_flow_live.py -v
+          "$py" -B tests/test_flow_debug_state.py -v
+          "$py" -B tests/test_application_runner.py -v
+          "$py" -ISB tests/test_rag_runtime.py -v
+          "$py" -IB tests/test_agentic_runtime.py -v
+          "$py" -ISB tests/test_knowledge_base.py -v
+          "$py" -ISB -m unittest discover -s tests -p 'test_access_*.py'
+          "$py" -B tests/test_lab.py -v
+          "$py" -B lab/record.py --check
+      - name: Exercise PostgreSQL workers and restart on all generated project types
+        if: matrix.plugin == 'langgraph-builder'
+        run: |
+          py="$RUNNER_TEMP/langgraph/bin/python"
+          "$py" -m pip install -r templates/common/server.lock
+          "$py" tests/verify_scaffold.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
+          "$py" tests/verify_application_run.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
+          "$py" tests/verify_local_postgres.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
+          pg="$(pg_config --bindir)"
+          socket="$(mktemp -d)"
+          "$pg/initdb" -D "$socket/db" --auth-local=trust --auth-host=reject --encoding=UTF8 --no-locale
+          "$pg/pg_ctl" -D "$socket/db" -l "$socket/server.log" -o "-c listen_addresses='' -k $socket" -w start
+          trap '"$pg/pg_ctl" -D "$socket/db" -m fast -w stop' EXIT
+          export AGENT_DATABASE_URL="host=$socket dbname=postgres"
+          "$py" tests/verify_server.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
+          "$py" tests/verify_application_postgres.py "$CARGO_TARGET_DIR/debug/langgraph-builder"
       - name: Compile the browser UI for WebAssembly
         if: matrix.ui
         run: |

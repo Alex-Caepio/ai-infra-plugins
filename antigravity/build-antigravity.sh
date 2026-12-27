@@ -24,6 +24,7 @@ PLUGIN_BINS = {
             "skill-foundry",
             "guardrails",
             "skillcache-engine",
+            "langgraph-builder",
         ],
     ),
     "graph-map": ("plugins/graph-map/bin", ["graph-map"]),
@@ -31,6 +32,7 @@ PLUGIN_BINS = {
     "context-graph": ("plugins/context-graph/bin", ["context-graph-engine"]),
     "skill-foundry": ("plugins/skill-foundry/bin", ["skill-foundry"]),
     "agent-guardrails": ("plugins/agent-guardrails/bin", ["guardrails"]),
+    "langgraph-builder": ("plugins/langgraph-builder/bin", ["langgraph-builder"]),
     "skillcache": ("plugins/skillcache/bin", ["skillcache-engine"]),
 }
 
@@ -60,7 +62,7 @@ def parse_args(argv):
         "--plugin",
         action="append",
         choices=sorted(PLUGIN_BINS.keys()),
-        help="Optional plugin filter (repeatable; defaults to all 7 plugins).",
+        help="Optional plugin filter (repeatable; defaults to all plugins).",
     )
     args = parser.parse_args(argv)
     if args.install is None and args.dist_dir is None:
