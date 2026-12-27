@@ -505,6 +505,7 @@ pub fn upgrade_configured(text: &str) -> Option<String> {
                 | "8403c710a757a8fd9a17216c4e38d504259886ead2cdb635c11b8ffb1bca25d2"
                 | "e5b3184fb290242b8f08197e2073d7edb98e8b10220b4d89a013f5b8b211abb0"
                 | "cc0b5d4d584abd21276d9fe024c56bf9b9197d2cb1b0da6a67c05d1ea4242509"
+                | "d2104ea3064c88881eb400ce1126ad48a5993aed9e804c34ef5fcde6a54ad0da"
         )
     {
         return None;

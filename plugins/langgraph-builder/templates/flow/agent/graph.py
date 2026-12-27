@@ -24,8 +24,10 @@ def configure(graph, step):
     pass
 
 
-def _builtin_route(state: State):
+def _builtin_route(state):
     """Выход встроенного блока «Условие» или «Согласование»."""
+    # LangGraph infers a separate input schema from a router annotation.
+    # Use the graph's active schema, including its current field reducers.
     return state["route"]
 
 

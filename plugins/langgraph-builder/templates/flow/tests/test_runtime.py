@@ -153,6 +153,10 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("agent.graph.STATE_ACCESS", None, create=True))
         custom = {field["name"] for field in PROJECT.get("state_fields", [])}
         if custom:
+            # Resolve hints before replacing State, also on Python 3.14+
+            # where annotation evaluation would otherwise be deferred.
+            from agent.graph import _builtin_route
+            get_type_hints(_builtin_route)
             hints = get_type_hints(State, include_extras=True)
             schema = TypedDict("FixtureState", {k: v for k, v in hints.items() if k not in custom}, total=False)
             self.enterContext(patch("agent.graph.State", schema))
